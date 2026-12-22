@@ -1,9 +1,11 @@
 python-telegram-bot[job-queue,webhooks]==22.7
 yt-dlp[default,curl-cffi]
-python-dotenv==1.0.1
-requests[socks]==2.32.3
+python-dotenv==1.2.4
+requests[socks]==2.34.2
 yandex-music==3.0.0
 soundcloud-v2==1.7.0
 pydantic==2.9.2
 pydantic-settings==2.6.1
 prometheus_client>=0.20.0
+# Serves the public webhook; PTB allows any 6.x, older ones have known CVEs.
+tornado>=6.6.2,<7

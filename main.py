@@ -15,6 +15,7 @@ import uuid
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urljoin
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -123,6 +124,14 @@ class YandexMusicPreviewError(UserFacingDownloadError):
     pass
 
 
+class RateLimitedError(Exception):
+    """A new download was refused by the per-user limit."""
+
+    def __init__(self, retry_after: float) -> None:
+        super().__init__(f"rate limited, retry after {retry_after:.0f}s")
+        self.retry_after = retry_after
+
+
 def _patch_ytdlp_yandex_music_https() -> None:
     """Yandex Music sometimes returns protocol-relative URLs that yt-dlp opens as HTTP."""
     try:
@@ -224,6 +233,9 @@ class Settings(BaseSettings):
     # Downloader limits
     max_concurrent_downloads: int = Field(default=5, ge=1)
     max_duration_sec: int = 600
+    # Wall-clock ceiling for one yt-dlp run. Without it a slow or endless source
+    # holds a download slot forever.
+    max_download_sec: int = Field(default=600, ge=30)
     min_duration_sec: int = 60
     max_size_mb: int = Field(default=48, validation_alias=AliasChoices("MAX_SIZE_MB", "MAX_UPLOAD_MB"))
     max_items_per_link: int = 10
@@ -235,6 +247,10 @@ class Settings(BaseSettings):
     rate_limit_window_sec: int = 600
     rate_limit_per_chat: int = 30
     rate_limit_window_chat_sec: int = 60
+    # Separate per-user buckets over the same window: a search is cheaper than a
+    # download, and inline mode starts one while the user is still typing.
+    rate_limit_search_per_user: int = 30
+    rate_limit_inline_per_user: int = 20
 
     # Liveness heartbeat (touched by JobQueue; consumed by docker healthcheck)
     heartbeat_interval_sec: int = Field(default=30, ge=5)
@@ -350,6 +366,7 @@ INLINE_PREPARE_WAIT_SECONDS = settings.inline_prepare_wait_seconds
 
 MAX_CONCURRENT_DOWNLOADS = settings.max_concurrent_downloads
 MAX_DURATION_SEC = settings.max_duration_sec
+MAX_DOWNLOAD_SEC = settings.max_download_sec
 MIN_DURATION_SEC = settings.min_duration_sec
 MAX_SIZE_MB = settings.max_size_mb
 MAX_ITEMS_PER_LINK = settings.max_items_per_link
@@ -415,6 +432,8 @@ SC_COOKIES_FILES = _nz(settings.sc_cookies_files)
 
 # Semaphore to limit parallel downloads
 sema = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+# Each search fans out to 2-6 yt-dlp threads, so it needs a cap of its own.
+search_sema = asyncio.Semaphore(4)
 ios_transcode_sema = threading.Semaphore(IOS_TRANSCODE_MAX_PARALLEL)
 
 
@@ -555,24 +574,35 @@ def _sema_in_use() -> int:
 # Per-user + per-chat rate limiting (sliding windows)
 RATE_LIMIT_PER_USER = max(0, settings.rate_limit_per_user)
 RATE_LIMIT_WINDOW_SEC = max(1, settings.rate_limit_window_sec)
+_RATE_LIMITS_PER_USER = {
+    "download": RATE_LIMIT_PER_USER,
+    "search": max(0, settings.rate_limit_search_per_user),
+    "inline": max(0, settings.rate_limit_inline_per_user),
+}
 RATE_LIMIT_PER_CHAT = max(0, settings.rate_limit_per_chat)
 RATE_LIMIT_WINDOW_CHAT_SEC = max(1, settings.rate_limit_window_chat_sec)
-_user_request_log: dict[int, list[float]] = {}
+_user_request_log: dict[tuple[str, int], list[float]] = {}
 _chat_request_log: dict[int, list[float]] = {}
 
 
-def _check_rate_limit(user_id: int | None, chat_id: int | None = None) -> tuple[bool, float]:
-    """Sliding-window per-user + per-chat limit. Returns (allowed, retry_after_sec)."""
+def _check_rate_limit(
+    user_id: int | None,
+    chat_id: int | None = None,
+    *,
+    scope: str = "download",
+) -> tuple[bool, float]:
+    """Sliding-window per-user (by scope) + per-chat limit. Returns (allowed, retry_after_sec)."""
     if ADMIN_ID and user_id == ADMIN_ID:
         return True, 0.0
     now = time.time()
 
     user_bucket: list[float] | None = None
-    if user_id and RATE_LIMIT_PER_USER > 0:
+    user_limit = _RATE_LIMITS_PER_USER[scope]
+    if user_id and user_limit > 0:
         window_start = now - RATE_LIMIT_WINDOW_SEC
-        user_bucket = _user_request_log.setdefault(user_id, [])
+        user_bucket = _user_request_log.setdefault((scope, user_id), [])
         user_bucket[:] = [t for t in user_bucket if t > window_start]
-        if len(user_bucket) >= RATE_LIMIT_PER_USER:
+        if len(user_bucket) >= user_limit:
             _metrics_inc("M_RATE_LIMIT_REJECTS", {"scope": "user"})
             return False, max(1.0, user_bucket[0] + RATE_LIMIT_WINDOW_SEC - now)
 
@@ -1851,6 +1881,82 @@ def _normalize_downloaded_files(files: list[Path]) -> list[Path]:
     return normalized
 
 
+_LIVE_STATUSES = {"is_live", "is_upcoming", "post_live"}
+
+
+def _is_live_info(info: Any) -> bool:
+    return isinstance(info, dict) and bool(
+        info.get("is_live") or info.get("live_status") in _LIVE_STATUSES
+    )
+
+
+def _reject_live(info: dict[str, Any], *, incomplete: bool = False) -> None:
+    """yt-dlp match_filter. A live stream has no duration and no Content-Length, so
+    neither MAX_DURATION_SEC nor max_filesize stops it: it records until the disk is full."""
+    if _is_live_info(info):
+        raise UserFacingDownloadError("Прямые эфиры не скачиваю. Пришли ссылку на запись.")
+
+
+def _download_bytes_cap() -> int:
+    # Twice the Telegram limit: segmented sources overshoot a little, and the iOS
+    # transcode may still bring the result under MAX_SIZE_MB.
+    return 2 * MAX_SIZE_MB * 1024 * 1024
+
+
+def _make_download_guard():
+    """yt-dlp progress hook: aborts a run that is too big or too long.
+
+    max_filesize only looks at Content-Length, which HLS/DASH segments do not have.
+    """
+    started = time.monotonic()
+
+    def _guard(status: dict[str, Any]) -> None:
+        if status.get("status") != "downloading":
+            return
+        if (status.get("downloaded_bytes") or 0) > _download_bytes_cap():
+            raise UserFacingDownloadError(f"Файл больше {MAX_SIZE_MB} MB — Telegram такой не примет.")
+        if time.monotonic() - started > MAX_DOWNLOAD_SEC:
+            raise UserFacingDownloadError("Источник отдаёт файл слишком медленно. Попробуй позже.")
+
+    return _guard
+
+
+# Share links that only redirect. yt-dlp opens them with its generic extractor, which
+# follows a redirect to any host (internal ones included), so generic is switched off
+# and these are resolved here, hop by hop, staying on the same supported site.
+SHARE_LINK_RE = re.compile(
+    r"^\s*https?://(?:vk\.cc|on\.soundcloud\.com|(?:(?:www|m)\.)?instagram\.com/share)/\S+\s*$",
+    re.I,
+)
+_SHARE_LINK_TARGETS = {"vk": VK_RE, "soundcloud": SOUNDCLOUD_RE, "instagram": INSTAGRAM_RE}
+_SHARE_LINK_MAX_HOPS = 4
+
+
+def _resolve_share_link(url: str, site: str) -> str:
+    target_re = _SHARE_LINK_TARGETS.get(site)
+    if target_re is None:
+        return url
+    current = url.strip()
+    for _ in range(_SHARE_LINK_MAX_HOPS):
+        if not SHARE_LINK_RE.match(current):
+            return current
+        with requests.get(
+            current,
+            allow_redirects=False,
+            stream=True,
+            timeout=10,
+            headers={"User-Agent": "Mozilla/5.0"},
+        ) as resp:
+            location = resp.headers.get("Location")
+        target = urljoin(current, location) if location else ""
+        if not target_re.match(target):
+            break
+        current = target
+    if not SHARE_LINK_RE.match(current):
+        return current
+    raise UserFacingDownloadError("Не удалось открыть короткую ссылку. Пришли полную ссылку.")
+
+
 def _ytdlp_common_opts(
     outtmpl: str,
     cookiefile: str | None = None,
@@ -1862,7 +1968,6 @@ def _ytdlp_common_opts(
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
-        "nocheckcertificate": True,
         "outtmpl": outtmpl,
         "restrictfilenames": False,
         "windowsfilenames": False,
@@ -1873,6 +1978,11 @@ def _ytdlp_common_opts(
         "sleep_interval_requests": 1,
         "retry_sleep_functions": {"http": lambda n: min(4 ** n, 60)},
         "max_filesize": MAX_SIZE_MB * 1024 * 1024,
+        "allowed_extractors": ["default", "-generic"],
+        "match_filter": _reject_live,
+        "progress_hooks": [_make_download_guard()],
+        # ffmpeg reports no progress while it runs, so cap its output directly.
+        "external_downloader_args": {"ffmpeg_o": ["-fs", str(_download_bytes_cap())]},
     }
     if proxy:
         opts["proxy"] = proxy
@@ -1930,6 +2040,7 @@ def _filter_entries_by_id(info: Any, wanted_id: str) -> Any:
 
 def _check_duration_limit(info: Any) -> None:
     for entry in _iter_entries(info):
+        _reject_live(entry)
         dur = entry.get("duration")
         if dur and dur > MAX_DURATION_SEC:
             raise UserFacingDownloadError(
@@ -2030,6 +2141,7 @@ def download_media_with_fallback(
     preferred_user_id: int | None = None,
 ) -> dict[str, Any]:
     """Try to download using no cookies (optional) and then multiple cookie files."""
+    url = _resolve_share_link(url, site)
     cookie_files = _cookie_files_for_site(site, preferred_user_id=preferred_user_id)
     attempts = _ordered_download_attempts(site, cookie_files)
 
@@ -2813,6 +2925,9 @@ def download_audio_with_fallback(source: str, tmp_dir: Path) -> dict[str, Any]:
     if site == "unknown":
         raise ValueError("Эта ссылка не поддерживается для скачивания музыки.")
 
+    if source_url:
+        source_url = _resolve_share_link(source_url, site)
+
     # Yandex Music + token: use official API first (no CDN rate limits)
     if site == "yandex_music" and source_url and YA_TOKEN:
         try:
@@ -2861,10 +2976,13 @@ def download_audio_with_fallback(source: str, tmp_dir: Path) -> dict[str, Any]:
             logger.warning("[music:%s] yt-dlp DownloadError: %s", site, e)
             if _looks_like_impersonate_missing(last_err_text):
                 _disable_impersonate(last_err_text[:160])
-        except UserFacingDownloadError as e:
+        except YandexMusicPreviewError as e:
             last_err = e
             last_err_text = str(e)
             logger.warning("[music:%s] %s", site, e)
+        except UserFacingDownloadError:
+            # Too long, too big, live: another cookie or proxy will not change it.
+            raise
         except Exception as e:
             last_err = e
             last_err_text = str(e)
@@ -3634,7 +3752,7 @@ def _search_music_candidates(query: str, n: int, prefix: str = "ytsearch") -> li
     entries = (info or {}).get("entries") or []
     results = []
     for e in entries:
-        if not isinstance(e, dict):
+        if not isinstance(e, dict) or _is_live_info(e):
             continue
         dur = e.get("duration")
         # SoundCloud flat extraction может не отдавать duration — пропускаем фильтр в этом случае
@@ -3654,6 +3772,11 @@ def _search_music_candidates(query: str, n: int, prefix: str = "ytsearch") -> li
 
 
 async def _search_music_multi_async(query: str, page_size: int) -> list[dict[str, Any]]:
+    async with search_sema:
+        return await _search_music_multi(query, page_size)
+
+
+async def _search_music_multi(query: str, page_size: int) -> list[dict[str, Any]]:
     """Search YouTube and SoundCloud in parallel, return a large interleaved pool for pagination."""
     pool_per_source = page_size * 4
     yt_task = asyncio.to_thread(_search_music_candidates, query, pool_per_source, "ytsearch")
@@ -3905,6 +4028,12 @@ async def music_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     # Свободный текст → поиск на YouTube + SoundCloud и выбор из результатов
+    allowed, retry_after = _check_rate_limit(requester_id, update.message.chat_id, scope="search")
+    if not allowed:
+        await update.message.reply_text(
+            f"Слишком много запросов. Попробуй через {int(retry_after)} сек."
+        )
+        return
     status_msg = await update.message.reply_text("Ищу…")
     try:
         candidates = await _search_music_multi_async(source, MUSIC_SEARCH_RESULTS)
@@ -4416,7 +4545,7 @@ async def _prepare_inline_cache_task(
             _clear_inline_prepare_failure(task_key)
             return entry
     except UserFacingDownloadError as e:
-        _record_inline_prepare_failure(task_key, "Посты не поддерживаются", str(e))
+        _record_inline_prepare_failure(task_key, "Не получится скачать", str(e))
         logger.warning("inline-кэш (%s) — пользовательская ошибка: %s", kind, e)
         return None
     except Exception as e:
@@ -4452,6 +4581,10 @@ def _get_or_schedule_inline_cache_prepare(
         return True, task
     if task:
         _inline_prepare_tasks.pop(key, None)
+
+    allowed, retry_after = _check_rate_limit(requester_id, scope="inline")
+    if not allowed:
+        raise RateLimitedError(retry_after)
 
     task = context.application.create_task(_prepare_inline_cache_task(
         context,
@@ -4683,6 +4816,11 @@ async def handle_guest_update(update: Update, context: ContextTypes.DEFAULT_TYPE
                 "Укажи ссылку на Instagram, TikTok, YouTube, VK, SoundCloud, Яндекс.Музыку или /music запрос.",
             ),
         )
+    except RateLimitedError as e:
+        await _answer_guest_query(
+            guest_query_id,
+            _guest_article_result("Слишком много запросов", f"Попробуй через {int(e.retry_after)} сек."),
+        )
     except Exception as e:
         logger.error("Ошибка guest-запроса: %s", e)
         try:
@@ -4863,6 +5001,12 @@ async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE
             cache_time=1,
             is_personal=True,
         )
+    except RateLimitedError as e:
+        await inline_query.answer(
+            [_inline_article("Слишком много запросов", f"Попробуй через {int(e.retry_after)} сек.")],
+            cache_time=1,
+            is_personal=True,
+        )
     except Exception as e:
         err_str = str(e)
         logger.error("Ошибка inline-запроса: %s", e)
@@ -4931,6 +5075,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if source:
             if update.message.chat_id:
                 save_user(update.message.chat_id)
+            allowed, retry_after = _check_rate_limit(
+                update.effective_user.id if update.effective_user else None,
+                update.message.chat_id,
+                scope="search",
+            )
+            if not allowed:
+                await update.message.reply_text(
+                    f"Слишком много запросов. Попробуй через {int(retry_after)} сек."
+                )
+                return
             try:
                 candidates = await _search_music_multi_async(source, MUSIC_SEARCH_RESULTS)
                 if not candidates:
@@ -4967,6 +5121,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     # 4) In private chats: any non-URL text → music search (outside sema — no download)
     if update.message.chat.type == "private" and not _looks_like_url(text) and not _extract_inline_music_source(text):
+        allowed, retry_after = _check_rate_limit(requester_id, chat_id, scope="search")
+        if not allowed:
+            await update.message.reply_text(
+                f"Слишком много запросов. Попробуй через {int(retry_after)} сек."
+            )
+            return
         status_msg = await update.message.reply_text("Ищу…")
         try:
             candidates = await _search_music_multi_async(text, MUSIC_SEARCH_RESULTS)

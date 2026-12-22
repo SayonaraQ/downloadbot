@@ -1,0 +1,13 @@
+# Secrets and runtime data stay on the host: compose mounts data/ and cookies/,
+# and passes .env at start.
+.env*
+!.env.example
+cookies/
+data/
+.git/
+.github/
+__pycache__/
+*.pyc
+*.bak*
+*.before-*
+tests/

@@ -29,6 +29,22 @@ services:
     restart: unless-stopped
     init: true
 
+    # The host is shared: a runaway ffmpeg or a leak must die here, not take the
+    # neighbours with it.
+    mem_limit: 1200m
+    memswap_limit: 1500m
+    pids_limit: 400
+    security_opt:
+      - no-new-privileges:true
+    # Root inside (yt-dlp updates itself with pip), but only with the capabilities it
+    # needs to write to data/, which belongs to another uid.
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+      - CHOWN
+      - FOWNER
+
     # Liveness via heartbeat file touched by JobQueue every HEARTBEAT_INTERVAL_SEC.
     # Container is unhealthy if the touch stalls (>90s by default) — covers
     # stuck event loop, deadlock, lost Telegram polling.
