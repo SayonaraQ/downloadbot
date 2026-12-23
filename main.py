@@ -2069,6 +2069,26 @@ def _filter_entries_by_id(info: Any, wanted_id: str) -> Any:
 
 
 
+PHOTO_FORMAT_ID = "photo"
+
+
+def _offer_photos(info: Any) -> None:
+    """Give every Instagram photo a format, so that yt-dlp downloads it like a video.
+
+    For yt-dlp a photo is a post without formats. Its pictures are among the thumbnails:
+    the last one is whole and in full size, the others are shrunk or cropped.
+    """
+    for entry in _iter_entries(info):
+        if not entry.get("formats") and entry.get("thumbnails"):
+            entry["formats"] = [{
+                "format_id": PHOTO_FORMAT_ID,
+                "url": entry["thumbnails"][-1]["url"],
+                "ext": "jpg",
+                "vcodec": "none",
+                "acodec": "none",
+            }]
+
+
 def _check_duration_limit(info: Any) -> None:
     for entry in _iter_entries(info):
         _reject_live(entry)
@@ -2092,7 +2112,8 @@ def _picked_formats(info: dict[str, Any]) -> tuple[Any, ...]:
 
 def _fetch_media(ydl: YoutubeDL, info: dict[str, Any], workdir: Path, site: str) -> list[Path]:
     """Download what ydl picks from info; raise FileTooBigError if Telegram will not take it."""
-    ydl.process_ie_result(info, download=True)
+    # A copy: yt-dlp leaves a playlist half-processed if a download in it is interrupted.
+    ydl.process_ie_result(dict(info), download=True)
 
     all_files = _collect_downloaded_files(workdir)
     selected_files, dropped_files = _select_primary_downloads(all_files)
@@ -2118,7 +2139,8 @@ def _download_media_with_cookie(
 ) -> dict[str, Any]:
     """Download url into workdir; return cache entry-like dict with files list."""
 
-    outtmpl = str(workdir / "%(id)s_%(playlist_index)s.%(ext)s")
+    # The files are sorted by name later, so the number comes first to keep the order of the post.
+    outtmpl = str(workdir / "%(playlist_index)s_%(id)s.%(ext)s")
     guard = _make_download_guard()  # one for all the steps, so MAX_DOWNLOAD_SEC covers them together
 
     def _build_opts(fmt: str) -> dict[str, Any]:
@@ -2129,6 +2151,8 @@ def _download_media_with_cookie(
         if site == "instagram":
             opts["noplaylist"] = False
             opts["playlistend"] = max(1, min(MAX_ITEMS_PER_LINK, 50))
+            opts["ignore_no_formats_error"] = True  # photos get theirs from _offer_photos
+            fmt = f"{fmt}/{PHOTO_FORMAT_ID}"
         else:
             opts["noplaylist"] = True
         opts["format"] = fmt
@@ -2137,7 +2161,13 @@ def _download_media_with_cookie(
 
     opts = _build_opts(_video_format_for_site(site))
     with YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+        if site == "instagram":
+            info = ydl.extract_info(url, download=False, process=False)
+            if not re.search(r"/(?:reels?|tv)/", url):  # always a video: its picture is only the cover
+                _offer_photos(info)
+            info = ydl.process_ie_result(info, download=False)
+        else:
+            info = ydl.extract_info(url, download=False)
 
         # If it's an Instagram story link with explicit id, try to download exactly that story
         selected_info = info
@@ -2228,8 +2258,8 @@ def download_media_with_fallback(
             _remember_successful_cookie(site, cookiefile)
             return result
         except UserFacingDownloadError:
-            # Deterministic, user-facing failures (duration limit, unsupported
-            # post type) must not be retried across cookies — surface immediately.
+            # Deterministic, user-facing failures (duration limit, file size)
+            # must not be retried across cookies — surface immediately.
             raise
         except DownloadError as e:
             last_err = e
@@ -2243,10 +2273,6 @@ def download_media_with_fallback(
                 continue
             if cookiefile and _looks_like_cookie_failure(err_lower):
                 _demote_cookie(cookiefile, last_err_text[:120])
-            if site == "instagram" and ("no video" in err_lower or "there is no video" in err_lower):
-                raise UserFacingDownloadError(
-                    "Фото-посты Instagram не поддерживаются — только Reels и Stories."
-                ) from e
         except Exception as e:
             last_err = e
             last_err_text = str(e)
@@ -2426,7 +2452,7 @@ async def _send_media_group(
                     raise FileNotFoundError(f"Missing media file: {path}")
 
                 fp = stack.enter_context(path.open("rb"))
-                input_file = InputFile(fp, filename=path.name)
+                input_file = InputFile(fp, filename=path.name, attach=True)
 
                 if kind == "photo":
                     media_group.append(InputMediaPhoto(media=input_file, caption=_cap(i), parse_mode=_pm(i)))
@@ -2546,6 +2572,14 @@ async def send_cache_entry(
                     with open(abs_path, "rb") as f:
                         msg = await context.bot.send_audio(chat_id=chat_id, audio=f, **ak)
                 items[i]["tg_file_id"] = msg.audio.file_id
+                first_caption_message_id = msg.message_id
+            elif kind == "photo":
+                items[i]["tg_file_id"], first_caption_message_id = await _send_single_item(
+                    update, context,
+                    kind=kind,
+                    media=tg_file_id if tg_file_id else Path(abs_path),
+                    **ak,
+                )
             else:
                 if tg_file_id:
                     msg = await context.bot.send_video(chat_id=chat_id, video=tg_file_id, **ak)
@@ -2555,7 +2589,7 @@ async def send_cache_entry(
                                                            supports_streaming=True, **ak)
                 items[i]["tg_file_id"] = msg.video.file_id if msg.video else (
                     msg.document.file_id if msg.document else "")
-            first_caption_message_id = msg.message_id
+                first_caption_message_id = msg.message_id
         else:
             fid, _ = await _send_single_item(
                 update, context,

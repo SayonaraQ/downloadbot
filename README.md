@@ -6,7 +6,7 @@ Telegram-бот для скачивания и отправки медиа из 
 
 ## Возможности
 
-- Instagram Reels, посты, карусели и сторис.
+- Instagram Reels, посты и карусели с фото и видео, сторис с видео.
 - YouTube и YouTube Shorts.
 - TikTok и короткие ссылки `vt.tiktok.com`.
 - VK, `vk.cc` и `vkvideo.ru`.
