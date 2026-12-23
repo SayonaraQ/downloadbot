@@ -20,7 +20,7 @@ from urllib.parse import urljoin
 
 MAIN_PY = Path(__file__).resolve().parent.parent / "main.py"
 NAMES = {
-    "UserFacingDownloadError", "INSTAGRAM_RE", "VK_RE", "SOUNDCLOUD_RE", "SHARE_LINK_RE",
+    "UserFacingDownloadError", "FileTooBigError", "INSTAGRAM_RE", "VK_RE", "SOUNDCLOUD_RE", "SHARE_LINK_RE",
     "_SHARE_LINK_TARGETS", "_SHARE_LINK_MAX_HOPS", "_resolve_share_link", "_LIVE_STATUSES",
     "_is_live_info", "_reject_live", "_download_bytes_cap", "_make_download_guard",
     "_iter_entries", "_check_duration_limit", "_check_rate_limit",
@@ -96,6 +96,8 @@ def main() -> int:
         "live inside a playlist": refused(ns["_check_duration_limit"], {"entries": [{"duration": 5}, {"is_live": True}]}),
         "too long": refused(ns["_check_duration_limit"], {"duration": 601}),
         "size under cap": not refused(guard, {"status": "downloading", "downloaded_bytes": 90 * mb}),
+        "size told beforehand and over the limit": refused(guard, {"status": "downloading", "downloaded_bytes": 1, "total_bytes": 49 * mb}),
+        "size told beforehand and fits": not refused(guard, {"status": "downloading", "downloaded_bytes": 1, "total_bytes": 48 * mb}),
         "size over cap": refused(guard, {"status": "downloading", "downloaded_bytes": 97 * mb}),
         "vk.cc -> vk.com": resolve("https://vk.cc/ok", "vk") == "https://vk.com/video-1_2",
         "vk.cc two hops": resolve("https://vk.cc/hop", "vk") == "https://vk.com/video-1_2",

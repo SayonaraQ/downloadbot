@@ -87,6 +87,14 @@ def _youtube_clip(size_1080p, size_720p):
     ]
 
 
+# A long TikTok: the only H.264 picture size comes in several bitrates, sizes are known.
+TIKTOK_LONG = [
+    _fmt("h264_540p_293", "h264", "aac", 1024, 293, size_mb=22.0),
+    _fmt("h264_540p_422", "h264", "aac", 1024, 422, size_mb=31.7),
+    _fmt("h264_540p_800", "h264", "aac", 1024, 800, size_mb=60.0),
+    _fmt("bytevc1_1080p", "h265", "aac", 1920, 430, size_mb=32.3),
+]
+
 # A source that publishes H.265 only — the fallback must still yield a file.
 # yt-dlp expects format lists ordered worst-to-best; keep that convention.
 H265_ONLY = [
@@ -99,6 +107,7 @@ CASES = [
     ("youtube still pairs avc1 video with m4a audio", YOUTUBE, ["137", "140"]),
     ("a clip too big for Telegram in 1080p comes in 720p", _youtube_clip(77.1, 25.8), ["136", "140"]),
     ("a short clip keeps 1080p", _youtube_clip(30.9, 12.0), ["137", "140"]),
+    ("a long tiktok comes in the bitrate that fits", TIKTOK_LONG, ["h264_540p_422"]),
     ("h265-only source still resolves", H265_ONLY, ["hevc_1080p"]),
 ]
 

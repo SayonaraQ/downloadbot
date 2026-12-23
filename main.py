@@ -120,6 +120,13 @@ class UserFacingDownloadError(ValueError):
     """Download failed for a reason that is safe and useful to show to the user."""
 
 
+class FileTooBigError(UserFacingDownloadError):
+    """The file does not fit into MAX_SIZE_MB in the chosen quality."""
+
+    def __init__(self) -> None:
+        super().__init__(f"Файл больше {MAX_SIZE_MB} MB — Telegram такой не примет.")
+
+
 class YandexMusicPreviewError(UserFacingDownloadError):
     pass
 
@@ -181,13 +188,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # TikTok and drops us into the bv*+ba tail, which picks its 1080p H.265
 # ladder and forces a transcode. Sources with no H.264 at all still fall
 # through to that tail and get normalized.
-# The first line is for YouTube: 40 MB of video and the sound of a 10-minute clip still fit in
-# MAX_SIZE_MB. In 1080p a clip of 3-4 minutes often does not, and yt-dlp then drops the file
-# instead of taking 720p.
+# YouTube and TikTok tell file sizes beforehand, so the lines with filesize pick the best
+# quality that fits into MAX_SIZE_MB: for YouTube 40 MB of video plus the sound of a 10-minute
+# clip, for TikTok the whole file. Other sites do not, see SMALLER_RESOLUTIONS.
 _DEFAULT_VIDEO_FORMAT = (
     "bestvideo[vcodec~='^(avc1|h264)'][ext=mp4][filesize<40M]+bestaudio[acodec~='^(mp4a|aac)'][ext=m4a]/"
     "bestvideo[vcodec~='^(avc1|h264)'][ext=mp4]+bestaudio[acodec~='^(mp4a|aac)'][ext=m4a]/"
     "bestvideo[vcodec~='^(avc1|h264)']+bestaudio[acodec~='^(mp4a|aac)']/"
+    "best[vcodec~='^(avc1|h264)'][ext=mp4][filesize<48MiB]/"
     "best[vcodec~='^(avc1|h264)'][ext=mp4]/"
     "best[vcodec~='^(avc1|h264)']/"
     "bv*[ext=mp4]+ba[ext=m4a]/"
@@ -296,8 +304,6 @@ class Settings(BaseSettings):
     # Video format
     video_format: str = _DEFAULT_VIDEO_FORMAT
     instagram_video_format: str = _DEFAULT_INSTAGRAM_VIDEO_FORMAT
-    video_format_fallback: str = "bestvideo*+bestaudio/best"
-    instagram_video_format_fallback: str = ""
     merge_output_format: str = "mp4"
 
     # iOS normalization
@@ -405,8 +411,6 @@ DEFAULT_VIDEO_FORMAT = _DEFAULT_VIDEO_FORMAT
 DEFAULT_INSTAGRAM_VIDEO_FORMAT = _DEFAULT_INSTAGRAM_VIDEO_FORMAT
 VIDEO_FORMAT = settings.video_format
 INSTAGRAM_VIDEO_FORMAT = settings.instagram_video_format
-VIDEO_FORMAT_FALLBACK = settings.video_format_fallback
-INSTAGRAM_VIDEO_FORMAT_FALLBACK = settings.instagram_video_format_fallback or VIDEO_FORMAT_FALLBACK
 MERGE_OUTPUT_FORMAT = settings.merge_output_format
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov"}
@@ -1212,12 +1216,6 @@ def _video_format_for_site(site: str) -> str:
     return VIDEO_FORMAT
 
 
-def _video_format_fallback_for_site(site: str) -> str:
-    if site == "instagram":
-        return INSTAGRAM_VIDEO_FORMAT_FALLBACK
-    return VIDEO_FORMAT_FALLBACK
-
-
 _TRACKING_PARAM_PREFIXES = ("utm_", "fbclid", "gclid", "ref", "src", "from", "share", "_branch_match_id", "si", "_r")
 
 
@@ -1913,15 +1911,18 @@ def _download_bytes_cap() -> int:
 def _make_download_guard():
     """yt-dlp progress hook: aborts a run that is too big or too long.
 
-    max_filesize only looks at Content-Length, which HLS/DASH segments do not have.
+    max_filesize only looks at Content-Length: HLS/DASH segments do not have it, and for a
+    file requested in chunks it is the size of a chunk.
     """
     started = time.monotonic()
 
     def _guard(status: dict[str, Any]) -> None:
         if status.get("status") != "downloading":
             return
+        if (status.get("total_bytes") or 0) > MAX_SIZE_MB * 1024 * 1024:
+            raise FileTooBigError()
         if (status.get("downloaded_bytes") or 0) > _download_bytes_cap():
-            raise UserFacingDownloadError(f"Файл больше {MAX_SIZE_MB} MB — Telegram такой не примет.")
+            raise FileTooBigError()
         if time.monotonic() - started > MAX_DOWNLOAD_SEC:
             raise UserFacingDownloadError("Источник отдаёт файл слишком медленно. Попробуй позже.")
 
@@ -2064,6 +2065,39 @@ def _check_duration_limit(info: Any) -> None:
             )
 
 
+# Steps down for a file over MAX_SIZE_MB. The number is the shorter side of the picture, so
+# vertical clips take the same steps; 540 stands for 480p and for Instagram's 504p.
+SMALLER_RESOLUTIONS = (720, 540, 360, 240)
+
+
+def _picked_formats(info: dict[str, Any]) -> tuple[Any, ...]:
+    """What yt-dlp has chosen for every video of an already processed info."""
+    return tuple(entry.get("format_id") for entry in _iter_entries(info))
+
+
+def _fetch_media(ydl: YoutubeDL, info: dict[str, Any], workdir: Path, site: str) -> list[Path]:
+    """Download what ydl picks from info; raise FileTooBigError if Telegram will not take it."""
+    ydl.process_ie_result(info, download=True)
+
+    all_files = _collect_downloaded_files(workdir)
+    selected_files, dropped_files = _select_primary_downloads(all_files)
+    if not all_files:
+        raise FileNotFoundError("Не удалось найти скачанные файлы после загрузки.")
+    if not selected_files:
+        raise FileNotFoundError("Скачивание завершилось без фото или видео.")
+    if dropped_files:
+        logger.info(
+            "[%s] Игнорирую побочные файлы после скачивания: %s",
+            site,
+            ", ".join(path.name for path in dropped_files),
+        )
+
+    selected_files = _normalize_downloaded_files(selected_files)
+    if any(path.stat().st_size > MAX_SIZE_MB * 1024 * 1024 for path in selected_files):
+        raise FileTooBigError()
+    return selected_files
+
+
 def _download_media_with_cookie(
     url: str, workdir: Path, *, cookiefile: str | None, site: str, js: bool = False
 ) -> dict[str, Any]:
@@ -2072,6 +2106,8 @@ def _download_media_with_cookie(
     outtmpl = str(workdir / "%(id)s_%(playlist_index)s.%(ext)s")
     def _build_opts(fmt: str) -> dict[str, Any]:
         opts = _ytdlp_common_opts(outtmpl=outtmpl, cookiefile=cookiefile, site=site, js=js)
+        # It would skip a big file silently; the download guard raises FileTooBigError instead.
+        opts.pop("max_filesize")
         if site == "instagram":
             opts["noplaylist"] = False
             opts["playlistend"] = max(1, min(MAX_ITEMS_PER_LINK, 50))
@@ -2093,51 +2129,30 @@ def _download_media_with_cookie(
 
         _check_duration_limit(selected_info)
 
-        # Decide what to download:
-        # - If we filtered playlist entries to the requested story id, download those entry URLs
-        # - Otherwise download the original URL (best effort)
-        targets: list[str] = []
-        if wanted_story_id and isinstance(selected_info, dict) and selected_info.get("entries"):
-            for e in selected_info.get("entries") or []:
-                if not isinstance(e, dict):
-                    continue
-                t = e.get("webpage_url") or e.get("url")
-                if isinstance(t, str) and t:
-                    targets.append(t)
+        tried = {_picked_formats(selected_info)}
+        try:
+            selected_files = _fetch_media(ydl, selected_info, workdir, site)
+        except FileTooBigError:
+            selected_files = []
 
-        if not targets:
-            targets = [url]
+    for res in SMALLER_RESOLUTIONS:
+        if selected_files:
+            break
+        with YoutubeDL({**_build_opts(VIDEO_FORMAT), "format_sort": [f"res:{res}"]}) as ydl:
+            selected_info = ydl.process_ie_result(selected_info, download=False)
+            picked = _picked_formats(selected_info)
+            if picked in tried:
+                continue
+            tried.add(picked)
+            logger.info("[%s] Файл больше %d MB, пробую качество ниже (до %dp)", site, MAX_SIZE_MB, res)
+            _cleanup_tmp_dir(workdir)
+            try:
+                selected_files = _fetch_media(ydl, selected_info, workdir, site)
+            except FileTooBigError:
+                pass
 
-        ydl.process_ie_result(selected_info, download=True)
-
-    all_files = _collect_downloaded_files(workdir)
-    selected_files, dropped_files = _select_primary_downloads(all_files)
-
-    if not selected_files and any(path.suffix.lower() in AUDIO_EXTENSIONS for path in all_files):
-        logger.warning(
-            "[%s] После скачивания остались только аудиофайлы (%s). Повторяю с fallback format.",
-            site,
-            ", ".join(path.name for path in all_files),
-        )
-        _cleanup_tmp_dir(workdir)
-        fallback_opts = _build_opts(_video_format_fallback_for_site(site))
-        with YoutubeDL(fallback_opts) as ydl:
-            ydl.download(targets)
-        all_files = _collect_downloaded_files(workdir)
-        selected_files, dropped_files = _select_primary_downloads(all_files)
-
-    if not all_files:
-        raise FileNotFoundError("Не удалось найти скачанные файлы после загрузки.")
     if not selected_files:
-        raise FileNotFoundError("Скачивание завершилось без фото или видео.")
-    if dropped_files:
-        logger.info(
-            "[%s] Игнорирую побочные файлы после скачивания: %s",
-            site,
-            ", ".join(path.name for path in dropped_files),
-        )
-
-    selected_files = _normalize_downloaded_files(selected_files)
+        raise FileTooBigError()
 
     title = None
     try:
