@@ -17,9 +17,9 @@ import shutil
 import sys
 import tempfile
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterable
 
 import yt_dlp
@@ -34,13 +34,16 @@ NAMES = {
 }
 KB = 1024
 requested: list[str] = []
+clock = [0.0]
 
 
 class Media(BaseHTTPRequestHandler):
-    """/<name>/<size in KB>.mp4 — a file of that size; a name with "nolen" does not tell it."""
+    """/<name>/<size in KB>.mp4 — a file of that size; a name with "nolen" does not tell it,
+    a name with "slow" takes 40 seconds of the test clock."""
 
     def do_GET(self):
         requested.append(self.path.split("/")[1])
+        clock[0] += 40 if "slow" in self.path else 0
         size = int(self.path.split("/")[2].split(".")[0]) * KB
         self.send_response(200)
         self.send_header("Content-Type", "video/mp4")
@@ -69,7 +72,7 @@ def load(info: dict[str, Any]) -> dict[str, Any]:
         "Any": Any, "Iterable": Iterable, "Path": Path, "os": os, "re": re, "shutil": shutil, "logger": log,
         "YoutubeDL": FakeSite, "MAX_SIZE_MB": 1, "MAX_ITEMS_PER_LINK": 10, "MERGE_OUTPUT_FORMAT": "mp4",
         "IMPERSONATE_SITES": set(), "_impersonate_available_at_runtime": lambda: False,
-        "time": time, "MAX_DOWNLOAD_SEC": 60, "_reject_live": lambda *_, **__: None, "_check_duration_limit": lambda _: None,
+        "time": SimpleNamespace(monotonic=lambda: clock[0]), "MAX_DOWNLOAD_SEC": 60, "_reject_live": lambda *_, **__: None, "_check_duration_limit": lambda _: None,
         "_extract_ig_story_id": lambda _: None, "_normalize_downloaded_files": lambda files: files,
         "_classify_file": lambda _: "video", "_stream_kinds_for_file": lambda p: (p.suffix == ".mp4", False),
     }
@@ -152,6 +155,10 @@ def main() -> int:
         "nothing fits: every quality is tried once": (
             run(video(fmt("240p", 1100, 240), fmt("360p", 1500, 360), fmt("720p", 3000, 720))),
             (["720p", "360p", "240p"], "FileTooBigError: Файл больше 1 MB — Telegram такой не примет.")),
+        "one time limit for all the steps": (
+            run(video(fmt("slow480p", 700, 480), fmt("slow720p", 1500, 720), fmt("slow1080p", 3000, 1080))),
+            (["slow1080p", "slow720p", "slow480p"],
+             "UserFacingDownloadError: Источник отдаёт файл слишком медленно. Попробуй позже.")),
         "empty post: no extra tries, no talk about size": (
             run({"_type": "playlist", "id": "p", "title": "t", "extractor": "x", "extractor_key": "X", "entries": []}, "instagram"),
             ([], "FileNotFoundError: Не удалось найти скачанные файлы после загрузки.")),

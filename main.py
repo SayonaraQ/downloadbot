@@ -2104,9 +2104,12 @@ def _download_media_with_cookie(
     """Download url into workdir; return cache entry-like dict with files list."""
 
     outtmpl = str(workdir / "%(id)s_%(playlist_index)s.%(ext)s")
+    guard = _make_download_guard()  # one for all the steps, so MAX_DOWNLOAD_SEC covers them together
+
     def _build_opts(fmt: str) -> dict[str, Any]:
         opts = _ytdlp_common_opts(outtmpl=outtmpl, cookiefile=cookiefile, site=site, js=js)
-        # It would skip a big file silently; the download guard raises FileTooBigError instead.
+        opts["progress_hooks"] = [guard]
+        # It would skip a big file silently; the guard raises FileTooBigError instead.
         opts.pop("max_filesize")
         if site == "instagram":
             opts["noplaylist"] = False
