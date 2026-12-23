@@ -850,7 +850,8 @@ def auto_update_ytdlp(force: bool = False) -> None:
         else:
             logger.info("Обновляю yt-dlp: %s → %s", current or "?", latest or "?")
         result = subprocess.run(
-            # `curl-cffi` extra provides browser impersonation targets for IG/TikTok.
+            # `curl-cffi` extra provides browser impersonation targets for IG/TikTok,
+            # `deno` is the JS runtime for YouTube, at the version this yt-dlp needs.
             [
                 sys.executable,
                 "-m",
@@ -860,7 +861,7 @@ def auto_update_ytdlp(force: bool = False) -> None:
                 "-U",
                 "--upgrade-strategy",
                 "eager",
-                "yt-dlp[default,curl-cffi]",
+                "yt-dlp[default,curl-cffi,deno]",
             ],
             check=False,
             stdout=subprocess.PIPE,
@@ -884,6 +885,8 @@ def auto_update_ytdlp(force: bool = False) -> None:
         ffprobe_path = shutil.which("ffprobe")
         if ffmpeg_path is None or ffprobe_path is None:
             logger.warning("ffmpeg/ffprobe не найдены в PATH — конвертация и проверка кодеков могут не работать")
+        if shutil.which("deno") is None:
+            logger.warning("deno не найден в PATH — повторная попытка для YouTube не спасёт от 403")
     except Exception as e:
         logger.warning(f"Не удалось обновить yt-dlp автоматически: {e}")
 
@@ -1961,12 +1964,16 @@ def _resolve_share_link(url: str, site: str) -> str:
     raise UserFacingDownloadError("Не удалось открыть короткую ссылку. Пришли полную ссылку.")
 
 
+YOUTUBE_SITES = {"youtube", "youtube_search"}
+
+
 def _ytdlp_common_opts(
     outtmpl: str,
     cookiefile: str | None = None,
     proxy: str | None = None,
     *,
     site: str | None = None,
+    js: bool = False,
 ) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
@@ -1993,6 +2000,11 @@ def _ytdlp_common_opts(
         opts["geo_verification_proxy"] = proxy
     if cookiefile and os.path.exists(cookiefile):
         opts["cookiefile"] = cookiefile
+    if site in YOUTUBE_SITES and not js:
+        # Without JS yt-dlp uses one quick client that gets a random 403 on about one download
+        # in five. With deno there are no 403s, but every video takes several seconds longer,
+        # so only the second try gets it.
+        opts["js_runtimes"] = {}
     if _impersonate_available_at_runtime() and site in IMPERSONATE_SITES:
         try:
             opts["impersonate"] = ImpersonateTarget.from_str(IMPERSONATE_TARGET)
@@ -2052,12 +2064,14 @@ def _check_duration_limit(info: Any) -> None:
             )
 
 
-def _download_media_with_cookie(url: str, workdir: Path, *, cookiefile: str | None, site: str) -> dict[str, Any]:
+def _download_media_with_cookie(
+    url: str, workdir: Path, *, cookiefile: str | None, site: str, js: bool = False
+) -> dict[str, Any]:
     """Download url into workdir; return cache entry-like dict with files list."""
 
     outtmpl = str(workdir / "%(id)s_%(playlist_index)s.%(ext)s")
     def _build_opts(fmt: str) -> dict[str, Any]:
-        opts = _ytdlp_common_opts(outtmpl=outtmpl, cookiefile=cookiefile, site=site)
+        opts = _ytdlp_common_opts(outtmpl=outtmpl, cookiefile=cookiefile, site=site, js=js)
         if site == "instagram":
             opts["noplaylist"] = False
             opts["playlistend"] = max(1, min(MAX_ITEMS_PER_LINK, 50))
@@ -2148,6 +2162,8 @@ def download_media_with_fallback(
     url = _resolve_share_link(url, site)
     cookie_files = _cookie_files_for_site(site, preferred_user_id=preferred_user_id)
     attempts = _ordered_download_attempts(site, cookie_files)
+    if site in YOUTUBE_SITES:
+        attempts = [*attempts, attempts[-1]]  # once more, with the JS runtime
 
     last_err: Exception | None = None
     last_err_text: str | None = None
@@ -2156,6 +2172,7 @@ def download_media_with_fallback(
     while idx < len(attempts):
         cookiefile = attempts[idx]
         idx += 1
+        js = site in YOUTUBE_SITES and idx > 1
         # Ensure temp directory is clean between attempts
         try:
             for p in tmp_dir.glob("*"):
@@ -2167,9 +2184,9 @@ def download_media_with_fallback(
             pass
         try:
             logger.info(
-                f"[{site}] Попытка {idx}/{len(attempts)} скачать URL. cookies={'нет' if not cookiefile else cookiefile}"
+                f"[{site}] Попытка {idx}/{len(attempts)} скачать URL. cookies={'нет' if not cookiefile else cookiefile} js={'да' if js else 'нет'}"
             )
-            result = _download_media_with_cookie(url, tmp_dir, cookiefile=cookiefile, site=site)
+            result = _download_media_with_cookie(url, tmp_dir, cookiefile=cookiefile, site=site, js=js)
             _remember_successful_cookie(site, cookiefile)
             return result
         except UserFacingDownloadError:
@@ -2768,6 +2785,7 @@ def _download_audio_with_cookie(
     site: str,
     source_url: str | None,
     proxy: str | None = None,
+    js: bool = False,
 ) -> dict[str, Any]:
     target = source_url or f"{AUDIO_SEARCH_PREFIX}:{source}"
 
@@ -2775,7 +2793,7 @@ def _download_audio_with_cookie(
         target = _normalize_yandex_music_url(source_url, cookiefile=cookiefile, proxy=proxy)
 
     outtmpl = str(workdir / "%(playlist_index)s_%(title).180B_%(id)s.%(ext)s")
-    opts = _ytdlp_common_opts(outtmpl=outtmpl, proxy=proxy, cookiefile=cookiefile, site=site)
+    opts = _ytdlp_common_opts(outtmpl=outtmpl, proxy=proxy, cookiefile=cookiefile, site=site, js=js)
     noplaylist = _audio_noplaylist(site, target if source_url else None)
     opts.update({
         "format": AUDIO_FORMAT,
@@ -2941,7 +2959,8 @@ def download_audio_with_fallback(source: str, tmp_dir: Path) -> dict[str, Any]:
 
     cookie_files = _cookie_files_for_audio_site(site)
     site_proxy = _proxy_for_audio_site(site)
-    # Build (cookiefile, proxy) pairs: first attempt without proxy, then with proxy as fallback
+    # Build (cookiefile, proxy) pairs: first attempt without proxy, then with proxy as fallback.
+    # YouTube gets one more direct attempt in between, with the JS runtime.
     cookie_attempts: list[str | None] = []
     if TRY_NO_COOKIES_FIRST:
         cookie_attempts.append(None)
@@ -2949,6 +2968,8 @@ def download_audio_with_fallback(source: str, tmp_dir: Path) -> dict[str, Any]:
     if not cookie_attempts:
         cookie_attempts.append(None)
     attempts: list[tuple[str | None, str | None]] = [(c, None) for c in cookie_attempts]
+    if site in YOUTUBE_SITES:
+        attempts.append((cookie_attempts[-1], None))
     if site_proxy:
         attempts += [(c, site_proxy) for c in cookie_attempts]
 
@@ -2957,14 +2978,16 @@ def download_audio_with_fallback(source: str, tmp_dir: Path) -> dict[str, Any]:
 
     for idx, (cookiefile, proxy) in enumerate(attempts, start=1):
         _cleanup_tmp_dir(tmp_dir)
+        js = site in YOUTUBE_SITES and idx > 1
         try:
             logger.info(
-                "[music:%s] Попытка %d/%d скачать аудио. cookies=%s proxy=%s",
+                "[music:%s] Попытка %d/%d скачать аудио. cookies=%s proxy=%s js=%s",
                 site,
                 idx,
                 len(attempts),
                 "нет" if not cookiefile else cookiefile,
                 "да" if proxy else "нет",
+                "да" if js else "нет",
             )
             return _download_audio_with_cookie(
                 source,
@@ -2973,6 +2996,7 @@ def download_audio_with_fallback(source: str, tmp_dir: Path) -> dict[str, Any]:
                 site=site,
                 source_url=source_url,
                 proxy=proxy,
+                js=js,
             )
         except DownloadError as e:
             last_err = e

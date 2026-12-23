@@ -1,5 +1,5 @@
 python-telegram-bot[job-queue,webhooks]==22.7
-yt-dlp[default,curl-cffi]
+yt-dlp[default,curl-cffi,deno]
 python-dotenv==1.2.4
 requests[socks]==2.34.2
 yandex-music==3.0.0
