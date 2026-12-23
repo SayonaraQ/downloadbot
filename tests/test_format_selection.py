@@ -37,10 +37,11 @@ def _video_format_from_main() -> str:
     raise AssertionError("_DEFAULT_VIDEO_FORMAT not found in main.py")
 
 
-def _fmt(format_id, vcodec, acodec, height, tbr, ext="mp4"):
+def _fmt(format_id, vcodec, acodec, height, tbr, ext="mp4", size_mb=None):
     return dict(
         format_id=format_id, vcodec=vcodec, acodec=acodec, ext=ext,
         width=int(height * 9 / 16) or 1, height=height, tbr=tbr,
+        filesize=size_mb and int(size_mb * 1e6),
         url="https://example.invalid/f", protocol="https",
     )
 
@@ -74,6 +75,18 @@ YOUTUBE = [
     _fmt("399", "av01.0.08M.08", "none", 1080, 2000),
 ]
 
+
+
+def _youtube_clip(size_1080p, size_720p):
+    return [
+        _fmt("140", "none", "mp4a.40.2", 0, 128, ext="m4a", size_mb=3.3),
+        _fmt("136", "avc1.64001f", "none", 720, 1000, size_mb=size_720p),
+        # HLS twin of 137: YouTube does not tell its size.
+        _fmt("270", "avc1.640028", "none", 1080, 2900),
+        _fmt("137", "avc1.640028", "none", 1080, 3000, size_mb=size_1080p),
+    ]
+
+
 # A source that publishes H.265 only — the fallback must still yield a file.
 # yt-dlp expects format lists ordered worst-to-best; keep that convention.
 H265_ONLY = [
@@ -84,6 +97,8 @@ H265_ONLY = [
 CASES = [
     ("tiktok prefers H.264 over the bigger H.265 ladder", TIKTOK, ["h264_540p"]),
     ("youtube still pairs avc1 video with m4a audio", YOUTUBE, ["137", "140"]),
+    ("a clip too big for Telegram in 1080p comes in 720p", _youtube_clip(77.1, 25.8), ["136", "140"]),
+    ("a short clip keeps 1080p", _youtube_clip(30.9, 12.0), ["137", "140"]),
     ("h265-only source still resolves", H265_ONLY, ["hevc_1080p"]),
 ]
 

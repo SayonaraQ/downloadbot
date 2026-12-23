@@ -181,7 +181,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # TikTok and drops us into the bv*+ba tail, which picks its 1080p H.265
 # ladder and forces a transcode. Sources with no H.264 at all still fall
 # through to that tail and get normalized.
+# The first line is for YouTube: 40 MB of video and the sound of a 10-minute clip still fit in
+# MAX_SIZE_MB. In 1080p a clip of 3-4 minutes often does not, and yt-dlp then drops the file
+# instead of taking 720p.
 _DEFAULT_VIDEO_FORMAT = (
+    "bestvideo[vcodec~='^(avc1|h264)'][ext=mp4][filesize<40M]+bestaudio[acodec~='^(mp4a|aac)'][ext=m4a]/"
     "bestvideo[vcodec~='^(avc1|h264)'][ext=mp4]+bestaudio[acodec~='^(mp4a|aac)'][ext=m4a]/"
     "bestvideo[vcodec~='^(avc1|h264)']+bestaudio[acodec~='^(mp4a|aac)']/"
     "best[vcodec~='^(avc1|h264)'][ext=mp4]/"
