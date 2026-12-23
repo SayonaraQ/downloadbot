@@ -190,7 +190,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # through to that tail and get normalized.
 # YouTube and TikTok tell file sizes beforehand, so the lines with filesize pick the best
 # quality that fits into MAX_SIZE_MB: for YouTube 40 MB of video plus the sound of a 10-minute
-# clip, for TikTok the whole file. Other sites do not, see SMALLER_RESOLUTIONS.
+# clip, for TikTok the whole file. Other sites do not, see SMALLER_QUALITIES.
 _DEFAULT_VIDEO_FORMAT = (
     "bestvideo[vcodec~='^(avc1|h264)'][ext=mp4][filesize<40M]+bestaudio[acodec~='^(mp4a|aac)'][ext=m4a]/"
     "bestvideo[vcodec~='^(avc1|h264)'][ext=mp4]+bestaudio[acodec~='^(mp4a|aac)'][ext=m4a]/"
@@ -1748,6 +1748,19 @@ def _ios_video_filter() -> str:
     )
 
 
+def _ios_bitrate_cap(probe: dict[str, Any]) -> list[str]:
+    """ffmpeg options that keep the converted video under MAX_SIZE_MB.
+
+    By CRF alone any source comes out at about 1 Mbit/s, which is over the limit from six minutes on.
+    """
+    duration = float((probe.get("format") or {}).get("duration") or 0)
+    if not duration:
+        return []
+    total_kbit = MAX_SIZE_MB * 1024 * 1024 * 8 / 1000 * 0.95  # 5 % for the container and bitrate peaks
+    kbit = max(100, int(total_kbit / duration) - 192)  # 192 is the sound
+    return ["-maxrate", f"{kbit}k", "-bufsize", f"{2 * kbit}k"]
+
+
 def _normalize_video_for_ios(path: Path) -> Path:
     if _classify_file(path) != "video":
         return path
@@ -1818,6 +1831,7 @@ def _normalize_video_for_ios(path: Path) -> Path:
             IOS_TRANSCODE_PRESET,
             "-crf",
             str(IOS_TRANSCODE_CRF),
+            *_ios_bitrate_cap(probe),
             "-vf",
             _ios_video_filter(),
             "-pix_fmt",
@@ -2065,9 +2079,10 @@ def _check_duration_limit(info: Any) -> None:
             )
 
 
-# Steps down for a file over MAX_SIZE_MB. The number is the shorter side of the picture, so
-# vertical clips take the same steps; 540 stands for 480p and for Instagram's 504p.
-SMALLER_RESOLUTIONS = (720, 540, 360, 240)
+# Steps down for a file over MAX_SIZE_MB: at most so many kbit/s where the site tells the bitrate
+# (fresh Instagram clips have ten bitrates of one picture size), at most so many pixels on the
+# shorter side where it does not; 540 stands for 480p. Ten minutes fit into 48 MB at 500 kbit/s.
+SMALLER_QUALITIES = ((1500, 720), (1000, 540), (500, 360), (250, 240))
 
 
 def _picked_formats(info: dict[str, Any]) -> tuple[Any, ...]:
@@ -2138,16 +2153,21 @@ def _download_media_with_cookie(
         except FileTooBigError:
             selected_files = []
 
-    for res in SMALLER_RESOLUTIONS:
+    for kbit, res in SMALLER_QUALITIES:
         if selected_files:
             break
-        with YoutubeDL({**_build_opts(VIDEO_FORMAT), "format_sort": [f"res:{res}"]}) as ydl:
+        with YoutubeDL({**_build_opts(VIDEO_FORMAT), "format_sort": [f"br:{kbit}", f"res:{res}"]}) as ydl:
+            for entry in _iter_entries(selected_info):
+                # A pair joined on the last step would be taken instead of a ready-made file picked now.
+                entry.pop("requested_formats", None)
             selected_info = ydl.process_ie_result(selected_info, download=False)
             picked = _picked_formats(selected_info)
             if picked in tried:
                 continue
             tried.add(picked)
-            logger.info("[%s] Файл больше %d MB, пробую качество ниже (до %dp)", site, MAX_SIZE_MB, res)
+            logger.info(
+                "[%s] Файл больше %d MB, пробую качество ниже (до %d кбит/с или %dp)", site, MAX_SIZE_MB, kbit, res
+            )
             _cleanup_tmp_dir(workdir)
             try:
                 selected_files = _fetch_media(ydl, selected_info, workdir, site)

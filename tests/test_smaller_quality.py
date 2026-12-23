@@ -8,30 +8,20 @@ Exit code: 0 — all passed, 1 — at least one case failed (details in stdout).
 """
 from __future__ import annotations
 
-import ast
 import copy
-import logging
-import os
-import re
-import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterable
+from typing import Any
 
 import yt_dlp
 
-MAIN_PY = Path(__file__).resolve().parent.parent / "main.py"
-NAMES = {
-    "UserFacingDownloadError", "FileTooBigError", "_download_bytes_cap", "_make_download_guard",
-    "_fetch_media", "_picked_formats", "VIDEO_EXTENSIONS", "AUDIO_EXTENSIONS", "YOUTUBE_SITES",
-    "SMALLER_RESOLUTIONS", "_DEFAULT_VIDEO_FORMAT", "_DEFAULT_INSTAGRAM_VIDEO_FORMAT",
-    "_iter_entries", "_ytdlp_common_opts", "_collect_downloaded_files",
-    "_select_primary_downloads", "_cleanup_tmp_dir", "_download_media_with_cookie",
-}
+from main_parts import load
+
 KB = 1024
 requested: list[str] = []
 clock = [0.0]
@@ -59,37 +49,43 @@ class Media(BaseHTTPRequestHandler):
         pass
 
 
-def load(info: dict[str, Any]) -> dict[str, Any]:
-    """Run the definitions listed in NAMES without importing main.py (it needs .env)."""
+def downloader(info: dict[str, Any]) -> Any:
+    """_download_media_with_cookie that finds this info under any link."""
 
     class FakeSite(yt_dlp.YoutubeDL):
-        def extract_info(self, url, download=True, **_):
-            return self.process_ie_result(copy.deepcopy(info), download=download)
+        def extract_info(self, url, download=True, process=True, **_):
+            raw = copy.deepcopy(info)
+            return self.process_ie_result(raw, download=download) if process else raw
 
-    log = logging.getLogger("test")
-    log.disabled = True
-    ns: dict[str, Any] = {
-        "Any": Any, "Iterable": Iterable, "Path": Path, "os": os, "re": re, "shutil": shutil, "logger": log,
-        "YoutubeDL": FakeSite, "MAX_SIZE_MB": 1, "MAX_ITEMS_PER_LINK": 10, "MERGE_OUTPUT_FORMAT": "mp4",
-        "IMPERSONATE_SITES": set(), "_impersonate_available_at_runtime": lambda: False,
-        "time": SimpleNamespace(monotonic=lambda: clock[0]), "MAX_DOWNLOAD_SEC": 60, "_reject_live": lambda *_, **__: None, "_check_duration_limit": lambda _: None,
-        "_extract_ig_story_id": lambda _: None, "_normalize_downloaded_files": lambda files: files,
-        "_classify_file": lambda _: "video", "_stream_kinds_for_file": lambda p: (p.suffix == ".mp4", False),
-    }
-    found = set()
-    for node in ast.parse(MAIN_PY.read_text(encoding="utf-8")).body:
-        name = getattr(node, "name", None) or (
-            node.targets[0].id
-            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) else None
-        )
-        if name in NAMES:
-            exec(compile(ast.Module([node], []), str(MAIN_PY), "exec"), ns)
-            found.add(name)
-    assert found == NAMES, f"not found in main.py: {NAMES - found}"
-    ns["VIDEO_FORMAT"] = ns["_DEFAULT_VIDEO_FORMAT"]
-    ns["_video_format_for_site"] = lambda site: ns[
-        "_DEFAULT_INSTAGRAM_VIDEO_FORMAT" if site == "instagram" else "_DEFAULT_VIDEO_FORMAT"]
-    return ns
+    formats = load("_DEFAULT_VIDEO_FORMAT", "_DEFAULT_INSTAGRAM_VIDEO_FORMAT")
+    return load(
+        "_download_media_with_cookie", YoutubeDL=FakeSite, MAX_SIZE_MB=1, MAX_ITEMS_PER_LINK=10,
+        MAX_DURATION_SEC=600, MAX_DOWNLOAD_SEC=60, time=SimpleNamespace(monotonic=lambda: clock[0]),
+        MERGE_OUTPUT_FORMAT="mp4", VIDEO_FORMAT=formats["_DEFAULT_VIDEO_FORMAT"],
+        INSTAGRAM_VIDEO_FORMAT=formats["_DEFAULT_INSTAGRAM_VIDEO_FORMAT"],
+        IMPERSONATE_TARGET="", _impersonate_available_at_runtime=lambda: False,
+        _normalize_downloaded_files=lambda files: files,
+        _stream_kinds_for_file=lambda path: (path.suffix == ".mp4", False),
+    )["_download_media_with_cookie"]
+
+
+def converted(seconds: int) -> str:
+    """A noisy clip that iPhone cannot play, after the conversion."""
+    convert = load(
+        "_normalize_video_for_ios", MAX_SIZE_MB=1, IOS_TRANSCODE_ENABLED=True, IOS_TRANSCODE_PRESET="ultrafast",
+        IOS_TRANSCODE_CRF=28, IOS_TRANSCODE_MAX_WIDTH=1280, IOS_TRANSCODE_MAX_HEIGHT=720, IOS_TRANSCODE_MAX_FPS=30,
+        IOS_TRANSCODE_MAX_PARALLEL=1, ios_transcode_sema=threading.Semaphore(),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        clip = Path(tmp, "clip.mp4")
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size=640x360:duration={seconds},noise=alls=40:allf=t",
+            "-f", "lavfi", "-i", f"sine=duration={seconds}", "-b:v", "250k", "-b:a", "32k", "-pix_fmt", "yuv444p", str(clip),
+        ], check=True)
+        assert clip.stat().st_size < KB * KB, "the clip has to fit before the conversion"
+        result = convert["_normalize_video_for_ios"](clip)
+        streams = [s.get("pix_fmt") or s["codec_name"] for s in convert["_probe_media"](result)["streams"]]
+        return f"{'fits' if result.stat().st_size <= KB * KB else 'too big'}: {', '.join(streams)}"
 
 
 def glue(_, info: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
@@ -119,7 +115,7 @@ def main() -> int:
         requested.clear()
         with tempfile.TemporaryDirectory() as tmp:
             try:
-                files = load(info)["_download_media_with_cookie"]("u", Path(tmp), cookiefile=None, site=site)["files"]
+                files = downloader(info)("u", Path(tmp), cookiefile=None, site=site)["files"]
                 return list(requested), [Path(f).stat().st_size // KB for f in files]
             except Exception as exc:
                 return list(requested), f"{type(exc).__name__}: {exc}"
@@ -138,7 +134,22 @@ def main() -> int:
             formats.insert(0, fmt("sound", sound_kb, None, vcodec="none", ext="m4a"))
         return video(*formats)
 
+    # Fresh Instagram clips: one picture size in many bitrates, none of them H.264; only the big ready-made file is.
+    fresh_reel = video(
+        fmt("sound", 100, None, vcodec="none", ext="m4a", tbr=67), fmt("ready", 3000, None, vcodec=None, acodec=None),
+        *(fmt(f"{kbit}k", kb, 720, vcodec="vp09.00.31.0", acodec="none", tbr=kbit) for kbit, kb in ((265, 200), (418, 700), (772, 1300), (1451, 2500))),
+    )
+    # A step that joins picture and sound, then one that takes a ready-made file.
+    mixed_kinds = video(
+        fmt("sound", 100, None, vcodec="none", ext="m4a"), fmt("ready480p", 700, 480, vcodec=None, acodec=None),
+        fmt("v720p", 1500, 720, vcodec="vp9", acodec="none"), fmt("ready1080p", 3000, 1080, vcodec=None, acodec=None),
+    )
+
     cases = {
+        "one picture size in many bitrates: down by bitrate": (
+            run(fresh_reel, "instagram"), (["ready", "1451k", "772k", "418k", "sound"], [800])),
+        "a ready-made file after a joined pair": (run(mixed_kinds), (["ready1080p", "v720p", "ready480p"], [700])),
+        "the conversion for iPhone keeps to the limit": (converted(20), "fits: yuv420p, aac"),
         "fits: one request, best quality": (run(video(fmt("480p", 300, 480), fmt("1080p", 900, 1080))), (["1080p"], [900])),
         "too big: steps down to what fits": (run(video(*ladder)), (["1080p", "720p", "480p"], [700])),
         "instagram with sound": (run(reel(2000, 100), "instagram"), (["ready", "v720", "v504", "sound"], [700])),
