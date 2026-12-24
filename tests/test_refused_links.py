@@ -12,19 +12,12 @@ Exit code: 0 — all passed, 1 — at least one case failed (details in stdout).
 """
 from __future__ import annotations
 
-import asyncio
-import io
 import sys
-import tempfile
-from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
-import yt_dlp
 from yt_dlp.extractor.common import InfoExtractor
-from yt_dlp.networking import Response
 
-from main_parts import load
+from offline_bot import OfflineYDL, answers, offline_bot
 
 REFUSAL = "Неподдерживаемая ссылка, пришлите ссылку на видео или музыку."
 FIFTY = "https://www.youtube.com/playlist?list=fifty"
@@ -118,10 +111,6 @@ MUSIC = [
 ]
 
 
-class Taken(BaseException):
-    """yt-dlp has opened the site. Not an Exception, so that main.py does not take it for a failed download."""
-
-
 class Fifty(InfoExtractor):
     """A playlist of fifty videos, too long for the bot; remembers how many of them were looked at."""
 
@@ -138,90 +127,24 @@ class Fifty(InfoExtractor):
         return self.playlist_result(look(), "fifty")
 
 
-class OfflineYDL(yt_dlp.YoutubeDL):
-    def __init__(self, params):
-        super().__init__(params, auto_init=False)
-        self.add_info_extractor(Fifty())
-        self.add_default_info_extractors()
-
-    def to_stderr(self, *_, **__):
-        pass  # the errors expected here are compared, not read
-
-    def urlopen(self, req):
-        url = req if isinstance(req, str) else req.url
-        if url in SHORT_LINKS:
-            return Response(io.BytesIO(), SHORT_LINKS[url], {})
-        raise Taken(url)
-
-
-class Redirect:
-    """The answer to a short link that main.py opens itself."""
-
-    def __init__(self, url: str, **_: Any):
-        self.headers = {"Location": SHORT_LINKS[url]}
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        pass
-
-
 def main() -> int:
-    async def username(_: Any) -> str:
-        return "the_bot"
+    OfflineYDL.short_links = SHORT_LINKS
+    OfflineYDL.own_extractors = [Fifty]
+    main_py = offline_bot("handle_message", "music_command")
 
-    async def nothing_found(*_: Any) -> list[Any]:
-        return []
-
-    main_py = load(
-        "download_media_with_fallback", "download_audio_with_fallback", "_site_for_url", "handle_message", "music_command",
-        settings=load("Settings")["Settings"](_env_file=None), YoutubeDL=OfflineYDL, requests=SimpleNamespace(get=Redirect),
-        _impersonate_available_at_runtime=lambda: False, _cookie_files_for_site=lambda *_, **__: [],
-        _cookie_files_for_audio_site=lambda _: [], _cache_index={}, _cache_count=lambda *_: None,
-        _get_or_create_lock=lambda _: asyncio.Lock(), _purge_cache_entry=lambda _: None, _metrics_inc=lambda *_: None,
-        _check_rate_limit=lambda *_, **__: (True, 0.0), _get_bot_username=username, save_user=lambda _: None,
-        _search_music_multi_async=nothing_found,
-    )
+    def says(text: str, chat: str = "private") -> list[str]:
+        """What the bot writes back."""
+        return answers(main_py, text, chat)
 
     def verdict(link: str, sound: bool = False) -> str:
-        with tempfile.TemporaryDirectory() as tmp:
-            try:
-                if sound:
-                    main_py["download_audio_with_fallback"](link, Path(tmp))
-                else:
-                    main_py["download_media_with_fallback"](link, Path(tmp), main_py["_site_for_url"](link))
-            except Taken:
-                return "taken"
-            except Exception as exc:
-                return "refused" if str(exc) == REFUSAL else f"{type(exc).__name__}: {exc}"
-        return "nothing"
+        said = says(f"/music {link}" if sound else link)
+        if said == [REFUSAL]:
+            return "refused"
+        return "taken" if said and said[-1].startswith(("sound ", "video ")) else "\n".join(said)
 
     def others(expected: str, links: list[str], **how: Any) -> dict[str, str]:
         """Links that got another verdict."""
         return {link: got for link in links if (got := verdict(link, **how)) != expected}
-
-    def answers(text: str, chat: str = "private") -> list[str]:
-        """What the bot writes back."""
-        said: list[str] = []
-
-        async def say(words: str, **_: Any) -> Any:
-            said.append(words)
-            return SimpleNamespace(edit_text=say)
-
-        message = SimpleNamespace(
-            text=text, chat_id=1, chat=SimpleNamespace(type=chat), from_user=SimpleNamespace(id=2),
-            reply_text=say, reply_to_message=None,
-        )
-        update = SimpleNamespace(message=message, effective_user=message.from_user, effective_chat=message.chat)
-        handler = main_py["music_command" if text.startswith("/music") else "handle_message"]
-        try:
-            asyncio.run(asyncio.wait_for(handler(update, SimpleNamespace(user_data={}, bot=None)), 10))
-        except Taken:
-            said.append("taken")
-        except TimeoutError:
-            said.append("no answer")
-        return said
 
     def looked_at(sound: bool) -> tuple[int, str]:
         """How much of a playlist of fifty was looked at, and what came out."""
@@ -234,7 +157,7 @@ def main() -> int:
         sema = main_py["sema"]
         free, sema._value = sema._value, 0
         try:
-            return answers(text)
+            return says(text)
         finally:
             sema._value = free
 
@@ -245,26 +168,27 @@ def main() -> int:
         "videos, posts, stories and playlists are taken": (others("taken", SINGLE_AND_PLAYLISTS), {}),
         "tracks and playlists are taken in /music": (others("taken", MUSIC, sound=True), {}),
         "a track of Yandex that did not open is not called unsupported": (
-            verdict("https://music.yandex.ru/track/1", sound=True) == "refused", False),
+            verdict("https://music.yandex.ru/track/1", sound=True), "Не удалось загрузить музыку."),
         "a playlist: only the first ten are looked at": (
-            looked_at(sound=False), (10, f"UserFacingDownloadError: {too_long}")),
+            looked_at(sound=False), (10, too_long)),
         "a playlist in /music: only the first ten are looked at": (
-            looked_at(sound=True), (10, "UserFacingDownloadError: Трек слишком длинный. Максимальная длительность 10 минут.")),
-        "a profile in a private chat: the bot says that it is not supported": (answers("https://www.tiktok.com/@someone"), [REFUSAL]),
-        "the same with words around": (answers("Смотри https://www.youtube.com/@someone класс"), [REFUSAL]),
-        "a profile of a musician": (answers("https://soundcloud.com/someone"), [REFUSAL]),
-        "a channel in /music": (answers("/music https://www.youtube.com/@someone"), [REFUSAL]),
-        "a command gets an answer in a group too": (answers("/music https://www.youtube.com/@someone", "supergroup"), [REFUSAL]),
-        "a link to another site": (answers("https://x.com/someone/status/1"), [REFUSAL]),
+            looked_at(sound=True), (10, "Трек слишком длинный. Максимальная длительность 10 минут.")),
+        "a profile in a private chat: the bot says that it is not supported": (says("https://www.tiktok.com/@someone"), [REFUSAL]),
+        "the same with words around": (says("Смотри https://www.youtube.com/@someone класс"), [REFUSAL]),
+        "a profile of a musician": (says("https://soundcloud.com/someone"), [REFUSAL]),
+        "a channel in /music": (says("/music https://www.youtube.com/@someone"), [REFUSAL]),
+        "a command gets an answer in a group too": (says("/music https://www.youtube.com/@someone", "supergroup"), [REFUSAL]),
+        "a link to another site": (says("https://x.com/someone/status/1"), [REFUSAL]),
         "a link to another site with words around is not a song to search for": (
-            answers("Смотри https://x.com/someone/status/1"), [REFUSAL]),
+            says("Смотри https://x.com/someone/status/1"), [REFUSAL]),
         "it does not wait for the downloads of others": (busy_answers("https://x.com/someone/status/1"), [REFUSAL]),
-        "a profile in a group: silence": (answers("https://www.tiktok.com/@someone", "supergroup"), []),
-        "the same with a mention of the bot": (answers("@the_bot https://www.tiktok.com/@someone", "supergroup"), []),
-        "a profile of a musician in a group": (answers("https://soundcloud.com/someone", "supergroup"), []),
-        "a link to another site in a group": (answers("https://x.com/someone/status/1", "supergroup"), []),
-        "a video in a group is taken": (answers("https://www.tiktok.com/@someone/video/1", "supergroup"), ["taken"]),
-        "a group is still told why a video was not sent": (answers(FIFTY, "supergroup"), [too_long]),
+        "a profile in a group: silence": (says("https://www.tiktok.com/@someone", "supergroup"), []),
+        "the same with a mention of the bot": (says("@the_bot https://www.tiktok.com/@someone", "supergroup"), []),
+        "a profile of a musician in a group": (says("https://soundcloud.com/someone", "supergroup"), []),
+        "a link to another site in a group": (says("https://x.com/someone/status/1", "supergroup"), []),
+        "a video in a group is taken": (
+            says("https://www.tiktok.com/@someone/video/1", "supergroup"), ["video https://www.tiktok.com/@someone/video/1"]),
+        "a group is still told why a video was not sent": (says(FIFTY, "supergroup"), [too_long]),
     }
     failures = 0
     for name, (got, expected) in cases.items():

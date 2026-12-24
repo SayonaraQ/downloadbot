@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import http.cookiejar as cookiejar
 import importlib.metadata
@@ -774,9 +775,46 @@ def _session_page(session: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, 
 # -------------------------
 # URL patterns (keep strict behaviour: react only to supported domains)
 # -------------------------
+def _highlight_address(link: re.Match[str]) -> str:
+    """A highlight sent from the Instagram app keeps "highlight:<id>" in base64."""
+    try:
+        number = base64.b64decode(link[1] + "==").decode().removeprefix("highlight:")
+    except ValueError:
+        return link[0]
+    return f"https://www.instagram.com/stories/highlights/{number}/"
+
+
+# One video has many addresses, and yt-dlp knows only some of them. Each row turns one form into the known one.
+_ADDRESS_FORMS = [(re.compile(form, re.I), known) for form, known in (
+    # typed by hand
+    (r"(?<![\w@./=&?%#-])(?=(?:[\w-]+\.)?(?:instagram\.com|tiktok\.com|youtube\.com|youtu\.be|vk\.com|vk\.ru|vk\.cc"
+     r"|vkvideo\.ru|soundcloud\.com|music\.yandex\.\w+)/\S)", "https://"),
+    (r"https?://(?:(?:www|m)\.)?instagr(?:am\.com|\.am)/", "https://www.instagram.com/"),
+    (r"https://www\.instagram\.com/s/(aGlnaGxpZ2h0\w+)/?", _highlight_address),
+    (r"https?://(?:(?:www|m)\.)?tiktokv?\.com/", "https://www.tiktok.com/"),
+    (r"(https://www\.tiktok\.com/)(?:v|embed(?:/v\d+)?|player/v\d+|share/video)/(\d+)(?:\.html)?", r"\1@/video/\2"),
+    (r"https?://www\.youtu\.be/", "https://youtu.be/"),
+    (r"https?://(?!music\.)(?:[\w-]+\.)?youtube(?:-nocookie|kids)?\.com/", "https://www.youtube.com/"),
+    (r"https?://(?:(?:www|m|new)\.)?vk\.(?:com|ru)/", "https://vk.com/"),
+    (r"https?://(?:(?:www|m|vksport)\.)?vkvideo\.ru/", "https://vkvideo.ru/"),
+    (r"(https://vk(?:\.com|video\.ru)/)video_ext\.php\?(?:\S*?&)?oid=(-?\d+)&id=(\d+)\S*", r"\1video\2_\3"),  # a player
+    # a broadcast is a video too, and a video opened from a playlist or a channel keeps them in its address
+    (r"(https://vk(?:\.com|video\.ru)/)(?:[^\s?#]+/)?(?:video|live)(-?\d+_\d+)", r"\1video\2"),
+    (r"(https://vk(?:\.com|video\.ru)/)[^\s?#]+/clip(-?\d+_\d+)", r"\1clip\2"),
+    (r"https?://(?:(?:www|m|next)\.)?music\.yandex\.(?:com?\.)?[a-z]+/", "https://music.yandex.ru/"),
+)]
+
+
+def _known_addresses(text: str) -> str:
+    """The same text with every link to a supported site in the form that yt-dlp knows."""
+    for form, known in _ADDRESS_FORMS:
+        text = form.sub(known, text)
+    return text
+
+
 INSTAGRAM_RE = re.compile(r"^\s*https?://(?:(?:www|m)\.)?instagram\.com/\S+\s*$", re.I)
 TIKTOK_RE = re.compile(r"^\s*(?:https?://(?:(?:www)\.)?tiktok\.com/\S+|https?://(?:vm|vt)\.tiktok\.com/\S+)\s*$", re.I)
-YOUTUBE_RE = re.compile(r"^\s*(?:https?://(?:(?:www|m)\.)?youtube\.com/\S+|https?://youtu\.be/\S+)\s*$", re.I)
+YOUTUBE_RE = re.compile(r"^\s*(?:https?://(?:(?:www|m|music)\.)?youtube\.com/\S+|https?://youtu\.be/\S+)\s*$", re.I)
 VK_RE = re.compile(r"^\s*(?:https?://(?:(?:www)\.)?vk\.com/\S+|https?://vk\.cc/\S+|https?://vkvideo\.ru/\S+)\s*$", re.I)
 SOUNDCLOUD_RE = re.compile(r"^\s*(?:https?://(?:(?:www|m)\.)?soundcloud\.com/\S+|https?://on\.soundcloud\.com/\S+)\s*$", re.I)
 SUPPORTED_VIDEO_URL_RE = re.compile(
@@ -789,7 +827,7 @@ YANDEX_URL_RE = re.compile(r"https?://(?:(?:www|m)\.)?music\.yandex\.(?:ru|by|kz
 YANDEX_FULL_URL_RE = re.compile(r"https?://(?:(?:www|m)\.)?music\.yandex\.(?:ru|by|kz|ua)/\S+", re.I)
 SOUNDCLOUD_FULL_URL_RE = re.compile(r"https?://(?:(?:www|m)\.)?soundcloud\.com/\S+|https?://on\.soundcloud\.com/\S+", re.I)
 SUPPORTED_AUDIO_URL_RE = re.compile(
-    r"https?://(?:(?:(?:www|m)\.)?music\.yandex\.(?:ru|by|kz|ua)|(?:(?:www|m)\.)?soundcloud\.com|on\.soundcloud\.com|(?:(?:www|m)\.)?youtube\.com|youtu\.be)/\S+",
+    r"https?://(?:(?:(?:www|m)\.)?music\.yandex\.(?:ru|by|kz|ua)|(?:(?:www|m)\.)?soundcloud\.com|on\.soundcloud\.com|(?:(?:www|m|music)\.)?youtube\.com|youtu\.be)/\S+",
     re.I,
 )
 
@@ -2023,7 +2061,7 @@ def _resolve_share_link(url: str, site: str) -> str:
             headers={"User-Agent": "Mozilla/5.0"},
         ) as resp:
             location = resp.headers.get("Location")
-        target = urljoin(current, location) if location else ""
+        target = _known_addresses(urljoin(current, location)) if location else ""
         if not target_re.match(target):
             break
         current = target
@@ -2032,15 +2070,14 @@ def _resolve_share_link(url: str, site: str) -> str:
     raise UserFacingDownloadError("Не удалось открыть короткую ссылку. Пришли полную ссылку.")
 
 
-# yt-dlp knows these sites only with www.
-WWW_ONLY_RE = re.compile(r"^(\s*https?://)(?:m\.)?((?:tiktok|instagram)\.com/)", re.I)
-
 # Streams of posts are not for the bot. Most of them have an extractor of their own, switched off in allowed_extractors.
 # Channels of YouTube and VK share one with playlists, so they are told apart by the address: on YouTube a channel may be
-# any word that does not lead to a video, and on VK a video opened from a channel keeps the channel in its address.
+# any word that does not lead to a video, an album or a playlist of YouTube Music, and on VK a video opened from a channel
+# keeps the channel in its address.
 CHANNEL_URL_RE = re.compile(
-    r"^\s*https?://(?:(?:www|m)\.)?(?:"
-    r"youtube\.com/(?!(?:watch|watch_popup|movie|shorts|live|embed|v|e|clip|playlist|attribution_link)(?:[/?#]|$))[^/?#]"
+    r"^\s*https?://(?:(?:www|m|music)\.)?(?:"
+    r"youtube\.com/(?!(?:watch|watch_popup|movie|shorts|live|embed|v|e|clip|playlist|attribution_link)(?:[/?#]|$)"
+    r"|browse/(?:MPREb_|VL))[^/?#]"
     r"|vk(?:\.com/video|video\.ru)/@(?!\S*[?&]z=(?:video|clip)))",
     re.I,
 )
@@ -2338,7 +2375,7 @@ def download_media_with_fallback(
     preferred_user_id: int | None = None,
 ) -> dict[str, Any]:
     """Try to download using no cookies (optional) and then multiple cookie files."""
-    url = WWW_ONLY_RE.sub(r"\1www.\2", _resolve_share_link(url, site))
+    url = _resolve_share_link(url, site)
     if CHANNEL_URL_RE.match(url):
         raise UnsupportedLinkError()
     cookie_files = _cookie_files_for_site(site, preferred_user_id=preferred_user_id)
@@ -3111,8 +3148,18 @@ def _download_audio_with_cookie(
     }
 
 
+YANDEX_PAGE_RE = re.compile(
+    r"/track/(?P<track>\d+)|/album/(?P<album>\d+)\b(?!/track/\d)"
+    r"|/users/(?P<owner>[^/?#]+)/playlists/(?P<kind>\d+)|/playlists/(?P<playlist>[\w.-]+)"
+)
+
+
 def _download_yandex_music_api(url: str, workdir: Path) -> dict[str, Any]:
-    """Download Yandex Music track via official API (avoids CDN rate limits)."""
+    """Download from Yandex Music via official API (avoids CDN rate limits; yt-dlp cannot open albums and playlists)."""
+    page = YANDEX_PAGE_RE.search(url)
+    if not page:
+        raise UnsupportedLinkError()
+
     try:
         from yandex_music import Client as _YMClient
         from yandex_music.utils.request import Request as _YMRequest
@@ -3123,38 +3170,52 @@ def _download_yandex_music_api(url: str, workdir: Path) -> dict[str, Any]:
     request = _YMRequest(proxy_url=proxy) if proxy else None
     client = _YMClient(YA_TOKEN, request=request).init()
 
-    track_id_m = re.search(r"/track/(\d+)", url)
-    if not track_id_m:
-        raise ValueError("Некорректная ссылка.")
-    track_id = track_id_m.group(1)
+    if page["track"]:
+        tracks = client.tracks([page["track"]])
+    elif page["album"]:
+        tracks = [track for disc in client.albums_with_tracks(page["album"]).volumes or [] for track in disc]
+    else:
+        playlist = client.users_playlists(page["kind"], page["owner"]) if page["kind"] else client.playlist(page["playlist"])
+        # more than needed: tracks closed by their owners stay in playlists
+        tracks = client.tracks([track.track_id for track in playlist.tracks[:100]])
+    if not page["track"]:
+        tracks = [track for track in tracks if track.available is not False][:max(1, min(MAX_ITEMS_PER_LINK, 50))]
+        # audiobooks and podcasts are albums too
+        if any((track.duration_ms or 0) > MAX_DURATION_SEC * 1000 for track in tracks):
+            raise UserFacingDownloadError(
+                f"Трек слишком длинный. Максимальная длительность {MAX_DURATION_SEC // 60} минут."
+            )
 
-    # album:track format may be needed; try plain track_id first
-    tracks = client.tracks([track_id])
-    if not tracks:
-        raise FileNotFoundError("Трек не найден через API")
-    track = tracks[0]
+    file_meta: list[dict[str, Any]] = []
+    for number, track in enumerate(tracks, start=1):
+        title = track.title or "Unknown"
+        performer = track.artists[0].name if track.artists else None
+        safe_name = re.sub(r'[\\/:*?"<>|]', "_", f"{performer} - {title}" if performer else title)
+        safe_name = safe_name.encode()[:240].decode(errors="ignore")  # a file name holds 255 bytes
+        filepath = workdir / (f"{number}. {safe_name}.mp3" if len(tracks) > 1 else f"{safe_name}.mp3")
 
-    title = track.title or "Unknown"
-    performer = track.artists[0].name if track.artists else None
-    safe_name = re.sub(r'[\\/:*?"<>|]', "_", f"{performer} - {title}" if performer else title)
-    filepath = workdir / f"{safe_name}.mp3"
+        # Try 320kbps, fall back to best available
+        try:
+            try:
+                track.download(str(filepath), codec="mp3", bitrate_in_kbps=320)
+            except Exception:
+                track.download(str(filepath))
+        except Exception as e:
+            logger.warning("[music:yandex_music] трек %s не скачался через API: %r", track.id, e)
+            continue
+        if filepath.exists() and filepath.stat().st_size > 0:
+            file_meta.append({"filename": filepath.name, "title": title, "performer": performer})
 
-    # Try 320kbps, fall back to best available
-    try:
-        track.download(str(filepath), codec="mp3", bitrate_in_kbps=320)
-    except Exception:
-        track.download(str(filepath))
-
-    if not filepath.exists() or filepath.stat().st_size == 0:
+    if not file_meta:
         raise FileNotFoundError("Файл не скачался через API")
 
-    logger.info("[music:yandex_music] API download OK: %s", filepath.name)
+    logger.info("[music:yandex_music] API download OK: %d из %d", len(file_meta), len(tracks))
     return {
-        "title": title,
+        "title": file_meta[0]["title"],
         "site": "yandex_music",
         "source_url": url,
-        "files": [str(filepath)],
-        "file_meta": [{"filename": filepath.name, "title": title, "performer": performer}],
+        "files": [str(workdir / meta["filename"]) for meta in file_meta],
+        "file_meta": file_meta,
     }
 
 
@@ -3181,6 +3242,8 @@ def download_audio_with_fallback(source: str, tmp_dir: Path) -> dict[str, Any]:
     if site == "yandex_music" and source_url and YA_TOKEN:
         try:
             return _download_yandex_music_api(source_url, tmp_dir)
+        except UserFacingDownloadError:
+            raise
         except Exception as e:
             logger.warning("[music:yandex_music] API failed, falling back to yt-dlp: %s", e)
 
@@ -4260,6 +4323,13 @@ async def music_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             reply_markup=ForceReply(selective=True, input_field_placeholder="Например: Каста - Сказка"),
         )
         return
+    await _send_music(update, context, source)
+
+
+async def _send_music(update: Update, context: ContextTypes.DEFAULT_TYPE, source: str) -> None:
+    """The track behind a link, or a choice of tracks for a name."""
+    source = _known_addresses(source)
+    source = _extract_audio_url(source) or source
 
     if update.message.chat_id:
         save_user(update.message.chat_id)
@@ -4909,9 +4979,7 @@ def _extract_inline_music_source(text: str) -> str | None:
         return payload or None
 
     audio_url = _extract_audio_url(stripped)
-    if not audio_url:
-        return None
-    if YANDEX_URL_RE.search(audio_url) or SOUNDCLOUD_FULL_URL_RE.search(audio_url):
+    if audio_url and not SUPPORTED_VIDEO_URL_RE.match(audio_url):
         return audio_url
     return None
 
@@ -4948,6 +5016,7 @@ def _guest_message_user_id(message: Any) -> int | None:
 
 
 async def _normalize_guest_text(text: str, context: ContextTypes.DEFAULT_TYPE) -> str:
+    text = _known_addresses(text)
     username = await _get_bot_username(context)
     if not username:
         return re.sub(r"\s+", " ", text).strip()
@@ -5097,7 +5166,7 @@ async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     _metrics_inc("M_INLINE_QUERIES", {"result": "received"})
 
-    text = inline_query.query.strip()
+    text = _known_addresses(inline_query.query.strip())
     if not text:
         _metrics_inc("M_INLINE_QUERIES", {"result": "empty"})
         await inline_query.answer(
@@ -5292,6 +5361,7 @@ async def _get_bot_username(context: ContextTypes.DEFAULT_TYPE) -> str | None:
 
 
 async def _normalize_mention_text(text: str, context: ContextTypes.DEFAULT_TYPE) -> tuple[str, bool]:
+    text = _known_addresses(text)
     username = await _get_bot_username(context)
     if not username:
         return text.strip(), False
@@ -5313,9 +5383,9 @@ def _is_music_forcereply(message: Any) -> bool:
     return "Напиши название трека" in reply_text
 
 
-async def _refuse_link(message: Any) -> None:
+async def _refuse_link(message: Any, text: str) -> None:
     """In a group a link may be meant for people, so only a private chat gets an answer."""
-    host = _url_host(message.text)
+    host = _url_host(text)
     if host is None:
         return
     logger.info("Ссылка не поддерживается (%s)", host)
@@ -5337,38 +5407,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await broadcast_text_input(update, context)
         return
 
-    # Reply to /music ForceReply prompt → treat as music search
+    # Reply to /music ForceReply prompt → the same as /music with a name or a link
     if _is_music_forcereply(update.message):
         source = update.message.text.strip()
         if source:
-            if update.message.chat_id:
-                save_user(update.message.chat_id)
-            allowed, retry_after = _check_rate_limit(
-                update.effective_user.id if update.effective_user else None,
-                update.message.chat_id,
-                scope="search",
-            )
-            if not allowed:
-                await update.message.reply_text(
-                    f"Слишком много запросов. Попробуй через {int(retry_after)} сек."
-                )
-                return
-            try:
-                candidates = await _search_music_multi_async(source, MUSIC_SEARCH_RESULTS)
-                if not candidates:
-                    await update.message.reply_text("Ничего не найдено.")
-                    return
-                sent = await update.message.reply_text(f"Результаты по «{source}»:", reply_markup=InlineKeyboardMarkup([]))
-                session_id = _create_music_session(candidates, context.bot, sent.chat_id, sent.message_id)
-                page, has_prev, has_more = _session_page(_music_search_sessions[session_id])
-                await context.bot.edit_message_reply_markup(
-                    chat_id=sent.chat_id,
-                    message_id=sent.message_id,
-                    reply_markup=_music_search_keyboard(session_id, page, has_prev, has_more),
-                )
-            except Exception as e:
-                logger.error("Ошибка поиска через ForceReply: %s", e)
-                await update.message.reply_text("Не удалось выполнить поиск.")
+            await _send_music(update, context, source)
         return
 
     text, was_mentioned = await _normalize_mention_text(update.message.text, context)
@@ -5417,7 +5460,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     music_source = _extract_inline_music_source(text)
     is_video = _looks_like_supported_video_url(text)
     if not music_source and not is_video:
-        await _refuse_link(update.message)
+        await _refuse_link(update.message, text)
         return
     allowed, retry_after = _check_rate_limit(requester_id, chat_id)
     if not allowed:
@@ -5433,7 +5476,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 entry = await _get_or_download_audio_entry(music_source, requester_id=requester_id)
                 await send_cache_entry(update, context, entry)
             except UnsupportedLinkError:
-                await _refuse_link(update.message)
+                await _refuse_link(update.message, text)
             except ValueError as e:
                 await update.message.reply_text(str(e))
             except Exception as e:
@@ -5456,7 +5499,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                         context.bot, update.message.chat_id, msg_id, AD_VIDEO_DELAY_SEC,
                     ))
             except UnsupportedLinkError:
-                await _refuse_link(update.message)
+                await _refuse_link(update.message, text)
             except ValueError as e:
                 await update.message.reply_text(str(e))
             except Exception as e:

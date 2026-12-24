@@ -20,7 +20,8 @@ from urllib.parse import urljoin
 
 MAIN_PY = Path(__file__).resolve().parent.parent / "main.py"
 NAMES = {
-    "UserFacingDownloadError", "FileTooBigError", "INSTAGRAM_RE", "VK_RE", "SOUNDCLOUD_RE", "SHARE_LINK_RE",
+    "UserFacingDownloadError", "FileTooBigError", "_highlight_address", "_ADDRESS_FORMS", "_known_addresses",
+    "INSTAGRAM_RE", "VK_RE", "SOUNDCLOUD_RE", "SHARE_LINK_RE",
     "_SHARE_LINK_TARGETS", "_SHARE_LINK_MAX_HOPS", "_resolve_share_link", "_LIVE_STATUSES",
     "_is_live_info", "_reject_live", "_download_bytes_cap", "_make_download_guard",
     "_iter_entries", "_check_duration_limit", "_check_rate_limit",
