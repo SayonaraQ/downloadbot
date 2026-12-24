@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import http.cookiejar as cookiejar
+import importlib.metadata
 import json
 import logging
 import math
@@ -821,11 +822,42 @@ YTDLP_UPDATE_INTERVAL_SEC = settings.ytdlp_update_interval_sec
 
 
 def _current_ytdlp_version() -> str | None:
+    """The installed version. After an update this process still runs on the one it has imported."""
     try:
-        from yt_dlp.version import __version__ as v  # type: ignore
-        return str(v)
-    except Exception:
+        return importlib.metadata.version("yt-dlp")
+    except importlib.metadata.PackageNotFoundError:
         return None
+
+
+_RUNNING_YTDLP = _current_ytdlp_version()
+_restart_wanted = threading.Event()
+# Tells the next process that the bot was away only for a moment, so messages sent meanwhile are still wanted.
+RESTARTED_ENV = "DOWNLOADBOT_RESTARTED"
+
+
+def _can_restart_on_new_ytdlp() -> bool:
+    """Has another yt-dlp been installed since the start, and does the bot start with it?"""
+    installed = _current_ytdlp_version()
+    if installed == _RUNNING_YTDLP:
+        return False
+    try:
+        subprocess.run(
+            [sys.executable, "-c", "import main"], cwd=Path(__file__).parent,
+            check=True, capture_output=True, text=True, timeout=120,
+        )
+        return True
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.error(
+            "С yt-dlp %s бот не запускается, остаюсь на %s: %s",
+            installed, _RUNNING_YTDLP, (getattr(e, "stderr", None) or str(e))[-500:],
+        )
+        return False
+
+
+def _restart(**env: str) -> None:
+    """Replace this process with a new one: only that one imports the new yt-dlp."""
+    logger.info("Перезапускаюсь: yt-dlp %s → %s", _RUNNING_YTDLP, _current_ytdlp_version())
+    os.execve(sys.executable, [sys.executable, *sys.argv], {**os.environ, **env})
 
 
 def _latest_ytdlp_version() -> str | None:
@@ -900,6 +932,13 @@ def auto_update_ytdlp(force: bool = False) -> None:
 
 async def ytdlp_update_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     await asyncio.to_thread(auto_update_ytdlp)
+    if not await asyncio.to_thread(_can_restart_on_new_ytdlp):
+        return
+    # Files on their way, ads to be taken off and buttons of a music search live in memory.
+    while _sema_in_use() or _bg_tasks or _inline_prepare_tasks or _music_search_sessions:
+        await asyncio.sleep(10)
+    _restart_wanted.set()
+    context.application.stop_running()
 
 
 _users_db_lock = threading.Lock()
@@ -5907,6 +5946,8 @@ def main() -> None:
     _load_cache_index_from_disk()
     _start_metrics_server()
     auto_update_ytdlp()
+    if _can_restart_on_new_ytdlp():
+        _restart()
 
     application = build_application()
     if WEBHOOK_URL:
@@ -5922,12 +5963,15 @@ def main() -> None:
             port=WEBHOOK_PORT,
             url_path=url_path,
             webhook_url=webhook_url,
-            drop_pending_updates=True,
+            drop_pending_updates=RESTARTED_ENV not in os.environ,
             secret_token=WEBHOOK_SECRET_TOKEN or None,
         )
     else:
         logger.info("Запуск в режиме polling")
         application.run_polling()
+
+    if _restart_wanted.is_set():
+        _restart(**{RESTARTED_ENV: "1"})
 
 
 if __name__ == "__main__":
