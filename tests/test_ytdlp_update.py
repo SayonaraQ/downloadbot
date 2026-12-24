@@ -29,6 +29,8 @@ class Bot:
         self.on_disk, self.released, self.starts = on_disk, released, starts
         self.busy: dict[str, Any] = {"_bg_tasks": set(), "_inline_prepare_tasks": {}, "_music_search_sessions": {}}
         self.downloads = 0
+        self.crowded = False  # as soon as one is served, the next one comes
+        self.waited = 0.0
 
         def update() -> None:
             self.on_disk = self.released
@@ -43,8 +45,11 @@ class Bot:
             self.next_env = environ
             raise Restarted
 
-        async def sleep(_: float) -> None:
+        async def sleep(seconds: float) -> None:
             self.did.append("waits")
+            self.waited += seconds
+            if self.crowded and self.waited < 86400:
+                return
             self.downloads = 0
             for work in self.busy.values():
                 work.clear()
@@ -62,6 +67,7 @@ class Bot:
             importlib=SimpleNamespace(metadata=SimpleNamespace(version=lambda _: self.on_disk, PackageNotFoundError=KeyError)),
             subprocess=SimpleNamespace(run=run, SubprocessError=subprocess.SubprocessError), asyncio=SimpleNamespace(sleep=sleep, to_thread=asyncio.to_thread),
             os=SimpleNamespace(execve=execve, environ=env or {}), _sema_in_use=lambda: self.downloads,
+            time=SimpleNamespace(monotonic=lambda: self.waited),
             WEBHOOK_URL="https://bot", WEBHOOK_PATH="", TOKEN="", WEBHOOK_LISTEN="", WEBHOOK_PORT=1, WEBHOOK_SECRET_TOKEN="",
             __file__="/app/main.py", **nothing, **self.busy,
         )
@@ -96,6 +102,9 @@ def main() -> int:
             bot.busy[name].update(value)
         return bot.start("2")[2:]
 
+    crowded = Bot()
+    crowded.crowded, crowded.downloads = True, 1
+    crowded.start("2")
     after_update = Bot()
     after_update.start("2")
     again = Bot(on_disk="2", released="2", env=getattr(after_update, "next_env", {}))
@@ -112,6 +121,8 @@ def main() -> int:
             busy(_inline_prepare_tasks={"k": 1}), ["tries to start", "waits", "stops", "starts anew"]),
         "the buttons of a search are still there: later": (
             busy(_music_search_sessions={"k": 1}), ["tries to start", "waits", "stops", "starts anew"]),
+        "somebody comes all the time: it waits for half an hour, not forever": (
+            [crowded.waited, *crowded.did[-2:]], [1800, "stops", "starts anew"]),
         "the bot cannot start with the new version: it keeps the old one": (
             Bot(starts=False).start("2"), online + ["tries to start"]),
         "the image has an old version: starts anew before going online": (

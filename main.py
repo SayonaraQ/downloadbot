@@ -833,6 +833,7 @@ _RUNNING_YTDLP = _current_ytdlp_version()
 _restart_wanted = threading.Event()
 # Tells the next process that the bot was away only for a moment, so messages sent meanwhile are still wanted.
 RESTARTED_ENV = "DOWNLOADBOT_RESTARTED"
+RESTART_WAIT_SEC = 1800
 
 
 def _can_restart_on_new_ytdlp() -> bool:
@@ -934,8 +935,11 @@ async def ytdlp_update_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     await asyncio.to_thread(auto_update_ytdlp)
     if not await asyncio.to_thread(_can_restart_on_new_ytdlp):
         return
-    # Files on their way, ads to be taken off and buttons of a music search live in memory.
-    while _sema_in_use() or _bg_tasks or _inline_prepare_tasks or _music_search_sessions:
+    # Ads to be taken off and buttons of a music search live in memory, so it is better to restart when there are none.
+    # But not to wait forever: one search a minute would be enough to keep the bot on the old version.
+    # Downloads are finished in any case, stop_running() waits for them.
+    deadline = time.monotonic() + RESTART_WAIT_SEC
+    while time.monotonic() < deadline and (_sema_in_use() or _bg_tasks or _inline_prepare_tasks or _music_search_sessions):
         await asyncio.sleep(10)
     _restart_wanted.set()
     context.application.stop_running()
