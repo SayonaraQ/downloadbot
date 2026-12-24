@@ -55,7 +55,12 @@ PLAYLISTS = {
     "/users/some.one/playlists/1000": [3, 1],
     "/users/some.one/playlists/3": [*[41] * 15, *range(1, 31), *[30] * 3000],  # the oldest tracks are closed
     "/playlist/lk.0-1": [2, 5],
+    "/users/the.bot/playlists/1001": [4],
+    "/playlist/closed.0-1": [4],
+    "/users/some.one/playlists/7": [4],
 }
+# Yandex opens closed playlists to their owner, and the owner of the token is one too
+VISIBILITY = {"/users/the.bot/playlists/1001": "private", "/playlist/closed.0-1": "private", "/users/some.one/playlists/7": None}
 BROKEN = 45  # Yandex gives the track, but not its file
 POOR = 46  # has no 320 kbit/s
 
@@ -80,7 +85,7 @@ class Yandex:
             discs = ALBUMS.get(int(m[1]))
             body = discs and {"id": int(m[1]), "title": "Album", "volumes": [[TRACKS[n] for n in disc] for disc in discs]}
         elif path in PLAYLISTS:
-            body = {"kind": 1000, "title": "Mine", "tracks": [
+            body = {"kind": 1000, "title": "Mine", "visibility": VISIBILITY.get(path, "public"), "tracks": [
                 {"id": n, "albumId": 1, "timestamp": ""} for n in PLAYLISTS[path]]}
         elif m := re.fullmatch(r"/tracks/(\d+)/download-info", path):
             body = [] if int(m[1]) == BROKEN else [{
@@ -127,6 +132,7 @@ def main() -> int:
 
     too_long = "Трек слишком длинный. Максимальная длительность 10 минут."
     unsupported = "Неподдерживаемая ссылка, пришлите ссылку на видео или музыку."
+    failed = "Не удалось загрузить музыку."
     cases = {
         "a track": (sent("/album/12/track/2"), songs(2)),
         "a track without the best quality": (sent("/track/46"), songs(46)),
@@ -142,6 +148,10 @@ def main() -> int:
             sent("/users/some.one/playlists/3"), songs(*range(1, 11))),
         "a playlist of thousands: Yandex is asked about a hundred": (Yandex.most_tracks, 100),
         "a playlist by its new address": (sent("/playlists/lk.0-1?utm_source=web"), songs(2, 5)),
+        "a closed playlist of the account that the bot uses": (sent("/users/the.bot/playlists/1001"), failed),
+        "nothing more is asked about it": (Yandex.asked[-1], "/users/the.bot/playlists/1001"),
+        "the same by its new address": (sent("/playlists/closed.0-1"), failed),
+        "a playlist that does not say who may see it": (sent("/users/some.one/playlists/7"), failed),
         "an audiobook": (sent("/album/3"), too_long),
         "an audiobook: nothing is downloaded": (files_asked("/album/3"), 0),
         "a track closed by its owner is left out": (sent("/album/4"), songs(1, 2)),

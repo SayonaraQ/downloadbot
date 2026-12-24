@@ -3176,6 +3176,8 @@ def _download_yandex_music_api(url: str, workdir: Path) -> dict[str, Any]:
         tracks = [track for disc in client.albums_with_tracks(page["album"]).volumes or [] for track in disc]
     else:
         playlist = client.users_playlists(page["kind"], page["owner"]) if page["kind"] else client.playlist(page["playlist"])
+        if playlist.visibility != "public":  # the token also opens the closed playlists of its owner
+            raise UserFacingDownloadError("Не удалось загрузить музыку.")
         # more than needed: tracks closed by their owners stay in playlists
         tracks = client.tracks([track.track_id for track in playlist.tracks[:100]])
     if not page["track"]:
