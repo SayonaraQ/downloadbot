@@ -5265,7 +5265,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
         return
 
-    if was_mentioned and not re.match(r"^/?music(?:@\w+)?(?:\s+|$)", text, re.I):
+    # In a group people talk about links; in a private chat a link is always meant for the bot.
+    if (was_mentioned or update.message.chat.type == "private") and not re.match(r"^/?music(?:@\w+)?(?:\s+|$)", text, re.I):
         text = _extract_audio_url(text) or _extract_supported_video_url(text) or text
 
     chat_id = update.message.chat_id
