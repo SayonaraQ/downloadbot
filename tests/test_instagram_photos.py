@@ -209,6 +209,9 @@ def main() -> int:
     def ids(count: int) -> list[str]:
         return [f"id{number}" for number in range(count)]
 
+    def refused(seconds: int) -> str:
+        return f"RetryAfter: Flood control exceeded. Retry in {seconds} seconds"
+
     cases = {
         "a photo: the whole picture in full size": (download(photo("A1")), [whole("A1")]),
         "a carousel of photos and videos: everything, in the order of the post": (
@@ -239,8 +242,13 @@ def main() -> int:
         "an album is too big and goes one by one, Telegram asks to wait: nothing is lost": (
             send(".mp4", ".mp4", request1=(413, {}), request3=(429, {"retry_after": 5})),
             ([(["video"], "ad"), (["video"], None)], 100, ids(2), [5.5])),
-        "Telegram asks to wait for an hour: the bot does not": (
-            send(".jpg", ".jpg", request1=(429, {"retry_after": 3600}))[3], []),
+        "Telegram asks to wait twice: a minute at most for the whole post": (
+            send(*[".jpg"] * 11, request1=(429, {"retry_after": 40}), request3=(429, {"retry_after": 40})),
+            ([(["photo"] * 6, "ad")], refused(40), [], [40.5])),
+        "Telegram asks to wait for an hour: no waiting, no more requests": (
+            send(".jpg", ".jpg", request1=(429, {"retry_after": 3600})), ([], refused(3600), [], [])),
+        "the same while files go one by one": (
+            send(".mp4", ".mp4", request1=(413, {}), request2=(429, {"retry_after": 3600})), ([], refused(3600), [], [])),
     }
     failures = 0
     for name, (got, expected) in cases.items():

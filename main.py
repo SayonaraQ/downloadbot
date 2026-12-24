@@ -2384,17 +2384,26 @@ async def _send_single_item(
 FLOOD_WAIT_MAX_SEC = 60
 
 
-async def _send_patiently(send: Callable[[], Awaitable[Any]]) -> Any:
-    """Call send; if Telegram refuses because it is too often, wait as long as it asks and call once more."""
-    try:
-        return await send()
-    except RetryAfter as e:
-        delay = float(e.retry_after) + 0.5
-        if delay > FLOOD_WAIT_MAX_SEC:
-            raise
-        logger.info("Telegram просит подождать, повторю отправку через %.0f с", delay)
-        await asyncio.sleep(delay)
-        return await send()
+class _Patience:
+    """Repeats a send that Telegram refuses because it is too often, after the time that Telegram asks for.
+
+    One for a whole post, so all its waits together are limited: a download slot stays busy meanwhile.
+    """
+
+    def __init__(self) -> None:
+        self.left: float = FLOOD_WAIT_MAX_SEC
+
+    async def send(self, send: Callable[[], Awaitable[Any]]) -> Any:
+        while True:
+            try:
+                return await send()
+            except RetryAfter as e:
+                delay = float(e.retry_after) + 0.5
+                if delay > self.left:
+                    raise
+            self.left -= delay
+            logger.info("Telegram просит подождать, повторю отправку через %.0f с", delay)
+            await asyncio.sleep(delay)
 
 
 async def _send_media_group(
@@ -2404,6 +2413,7 @@ async def _send_media_group(
     items: list[dict[str, Any]],
     caption: str | None,
     parse_mode: str | None = None,
+    patience: _Patience,
 ) -> tuple[list[str], int | None]:
     """Send album (photos/videos). Returns list of Telegram file_ids.
 
@@ -2411,6 +2421,7 @@ async def _send_media_group(
     "Can't parse inputmedia: media not found".
 
     We try sendMediaGroup first; if it fails, we fall back to sending items one-by-one.
+    Not if Telegram refuses because it is too often: it would refuse them as well.
     """
     chat_id = update.effective_chat.id
 
@@ -2469,7 +2480,7 @@ async def _send_media_group(
                 else:
                     media_group.append(InputMediaVideo(media=file_id, caption=_cap(i), parse_mode=_pm(i), supports_streaming=True))
 
-            msgs = await _send_patiently(lambda: context.bot.send_media_group(chat_id=chat_id, media=media_group))
+            msgs = await patience.send(lambda: context.bot.send_media_group(chat_id=chat_id, media=media_group))
             first_msg_id = msgs[0].message_id if msgs else None
             return [it["tg_file_id"] for it in items], first_msg_id
 
@@ -2495,7 +2506,7 @@ async def _send_media_group(
                         **_video_upload_kwargs(path),
                     ))
 
-            msgs = await _send_patiently(lambda: context.bot.send_media_group(chat_id=chat_id, media=media_group))
+            msgs = await patience.send(lambda: context.bot.send_media_group(chat_id=chat_id, media=media_group))
 
         # Extract returned file_ids
         out_ids: list[str] = []
@@ -2511,6 +2522,8 @@ async def _send_media_group(
         first_msg_id = msgs[0].message_id if msgs else None
         return out_ids, first_msg_id
 
+    except RetryAfter:
+        raise
     except Exception as e:
         logger.warning("sendMediaGroup не удался (%s). Отправляю по одному.", str(e))
 
@@ -2519,10 +2532,12 @@ async def _send_media_group(
     first_msg_id: int | None = None
     for i, it in enumerate(items):
         try:
-            fid, mid = await _send_patiently(lambda: _send_one(it, i=i))
+            fid, mid = await patience.send(lambda: _send_one(it, i=i))
             out.append(fid)
             if i == 0 and mid:
                 first_msg_id = mid
+        except RetryAfter:
+            raise
         except Exception as e:
             logger.warning("Не удалось отправить элемент %d/%d: %s", i + 1, len(items), str(e))
             out.append("")
@@ -2565,6 +2580,7 @@ async def send_cache_entry(
     if len(send_items) > 1 and all(x["kind"] in {"photo", "video"} for x in send_items):
         vid_ad = _build_ad_video_caption() if video_caption else None
         albums = math.ceil(len(send_items) / MediaGroupLimit.MAX_MEDIA_LENGTH)
+        patience = _Patience()
         file_ids: list[str] = []
         for n, album in enumerate(batched(send_items, math.ceil(len(send_items) / albums))):
             ad = vid_ad if n == 0 else None  # under the first album only
@@ -2572,6 +2588,7 @@ async def send_cache_entry(
                 update, context, items=list(album),
                 caption=ad[0] if ad else None,
                 parse_mode=ad[1] if ad else None,
+                patience=patience,
             )
             file_ids += ids
             if n == 0:
