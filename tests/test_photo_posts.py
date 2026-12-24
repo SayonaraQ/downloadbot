@@ -62,27 +62,12 @@ class InstagramIE(instagram.InstagramIE):
         return {"data": {"xig_polaris_media": {"if_not_gated_logged_out": self.post}}} if "graphql" in url else {}
 
 
-class TikTokUserIE(tiktok.TikTokUserIE):
-    """A profile with fifty videos; remembers how many of them were looked at."""
-
-    videos: list[dict[str, Any]] = []
-    looked_at = 0
-
-    def _real_extract(self, url):
-        def look():
-            for video in self.videos:
-                TikTokUserIE.looked_at += 1
-                yield video
-
-        return self.playlist_result(look(), "someone")
-
-
 class OfflineYDL(yt_dlp.YoutubeDL):
     tiktok_page = ""
 
     def __init__(self, params):
         super().__init__(params, auto_init=False)
-        for extractor in (InstagramIE, tiktok.TikTokIE, tiktok.TikTokVMIE, TikTokUserIE):
+        for extractor in (InstagramIE, tiktok.TikTokIE, tiktok.TikTokVMIE):
             self.add_info_extractor(extractor())
 
     def to_stderr(self, *_, **__):
@@ -250,10 +235,6 @@ def main() -> int:
     whole = "{}.jpg?stp=whole".format
     long_post = [f"{letter}1" for letter in "LKJIHGFEDCBA"]
     longest_tiktok = [f"p{number}" for number in range(35, 0, -1)]
-    TikTokUserIE.videos = [
-        {"id": f"v{number:02}", "title": "", "formats": [{"format_id": "0", "ext": "mp4", "url": f"{base}/9/v{number:02}"}]}
-        for number in range(50)
-    ]
 
     def ids(count: int) -> list[str]:
         return [f"id{number}" for number in range(count)]
@@ -288,9 +269,6 @@ def main() -> int:
             tiktok_post("https://www.tiktok.com/@someone/photo/1", video={"playAddr": f"{base}/9/video", "duration": 5}), ["video"]),
         "a photo post for friends only: an error that tells why": (
             "do not have permission" in str(tiktok_post("https://www.tiktok.com/@someone/photo/1", "A", status=10222)), True),
-        "a profile: as many videos as the setting allows": (
-            fetch("https://www.tiktok.com/@someone", "tiktok"), [f"v{number:02}" for number in range(10)]),
-        "the rest of the profile is not even looked at": (TikTokUserIE.looked_at, 10),
         "a photo with an ad is sent as a photo": (send(".jpg"), ([(["photo"], "ad")], 100, ["id0"], [])),
         "the same photo sent again by its id": (send(".jpg", by_id=True), ([(["photo"], "ad")], 100, ["id0"], [])),
         "a video with an ad is still sent as a video": (send(".mp4"), ([(["video"], "ad")], 100, ["id0"], [])),

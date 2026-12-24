@@ -1,8 +1,8 @@
 """
 Offline checks for the URL patterns in main.py — no network.
 
-The bot reacts only to links its regexes recognise; anything else is
-dropped without a reply or a log line (private chat) or answered with
+The bot takes only links its regexes recognise; anything else is
+called unsupported (private chat), ignored (group) or answered with
 "Ссылка не найдена" (inline). So a share-link domain missing from the
 patterns looks to the user like "the bot doesn't download" while the
 logs stay clean. Guards that every TikTok share-link domain yt-dlp can

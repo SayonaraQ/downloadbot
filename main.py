@@ -131,6 +131,13 @@ class FileTooBigError(UserFacingDownloadError):
         super().__init__(f"Файл больше {MAX_SIZE_MB} MB — Telegram такой не примет.")
 
 
+class UnsupportedLinkError(UserFacingDownloadError):
+    """The link is not for the bot: a stream of posts (a profile, a channel, a tag), a page without a video, another site."""
+
+    def __init__(self) -> None:
+        super().__init__("Неподдерживаемая ссылка, пришлите ссылку на видео или музыку.")
+
+
 class YandexMusicPreviewError(UserFacingDownloadError):
     pass
 
@@ -2025,6 +2032,25 @@ def _resolve_share_link(url: str, site: str) -> str:
     raise UserFacingDownloadError("Не удалось открыть короткую ссылку. Пришли полную ссылку.")
 
 
+# yt-dlp knows these sites only with www.
+WWW_ONLY_RE = re.compile(r"^(\s*https?://)(?:m\.)?((?:tiktok|instagram)\.com/)", re.I)
+
+# Streams of posts are not for the bot. Most of them have an extractor of their own, switched off in allowed_extractors.
+# Channels of YouTube and VK share one with playlists, so they are told apart by the address: on YouTube a channel may be
+# any word that does not lead to a video, and on VK a video opened from a channel keeps the channel in its address.
+CHANNEL_URL_RE = re.compile(
+    r"^\s*https?://(?:(?:www|m)\.)?(?:"
+    r"youtube\.com/(?!(?:watch|watch_popup|movie|shorts|live|embed|v|e|clip|playlist|attribution_link)(?:[/?#]|$))[^/?#]"
+    r"|vk(?:\.com/video|video\.ru)/@(?!\S*[?&]z=(?:video|clip)))",
+    re.I,
+)
+
+
+def _looks_like_unsupported_link(err_text: str) -> bool:
+    """yt-dlp has no extractor for the link, or it is switched off."""
+    return "no suitable extractor" in err_text.lower()
+
+
 YOUTUBE_SITES = {"youtube", "youtube_search"}
 
 
@@ -2050,7 +2076,10 @@ def _ytdlp_common_opts(
         "sleep_interval_requests": 1,
         "retry_sleep_functions": {"http": lambda n: min(4 ** n, 60)},
         "max_filesize": MAX_SIZE_MB * 1024 * 1024,
-        "allowed_extractors": ["default", "-generic"],
+        "allowed_extractors": [
+            "default", "-generic", "-tiktok:(user|tag|sound|effect)", "-instagram:(user|tag)", "-soundcloud:user",
+            "-yandexmusic:artist:.*",
+        ],
         "match_filter": _reject_live,
         "progress_hooks": [_make_download_guard()],
         # ffmpeg reports no progress while it runs, so cap its output directly.
@@ -2309,7 +2338,9 @@ def download_media_with_fallback(
     preferred_user_id: int | None = None,
 ) -> dict[str, Any]:
     """Try to download using no cookies (optional) and then multiple cookie files."""
-    url = _resolve_share_link(url, site)
+    url = WWW_ONLY_RE.sub(r"\1www.\2", _resolve_share_link(url, site))
+    if CHANNEL_URL_RE.match(url):
+        raise UnsupportedLinkError()
     cookie_files = _cookie_files_for_site(site, preferred_user_id=preferred_user_id)
     attempts = _ordered_download_attempts(site, cookie_files)
     if site in YOUTUBE_SITES:
@@ -2344,6 +2375,8 @@ def download_media_with_fallback(
             # must not be retried across cookies — surface immediately.
             raise
         except DownloadError as e:
+            if _looks_like_unsupported_link(str(e)):
+                raise UnsupportedLinkError() from e
             last_err = e
             last_err_text = str(e)
             logger.warning(f"[{site}] yt-dlp DownloadError: {e}")
@@ -2988,18 +3021,16 @@ def _download_audio_with_cookie(
 
     outtmpl = str(workdir / "%(playlist_index)s_%(title).180B_%(id)s.%(ext)s")
     opts = _ytdlp_common_opts(outtmpl=outtmpl, proxy=proxy, cookiefile=cookiefile, site=site, js=js)
-    noplaylist = _audio_noplaylist(site, target if source_url else None)
     opts.update({
         "format": AUDIO_FORMAT,
-        "noplaylist": noplaylist,
+        "noplaylist": _audio_noplaylist(site, target if source_url else None),
+        "playlistend": max(1, min(MAX_ITEMS_PER_LINK, 50)),
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": AUDIO_CODEC,
             "preferredquality": AUDIO_QUALITY,
         }],
     })
-    if not noplaylist:
-        opts["playlistend"] = max(1, min(MAX_ITEMS_PER_LINK, 50))
 
     if site == "yandex_music":
         opts.setdefault("http_headers", {})
@@ -3143,6 +3174,8 @@ def download_audio_with_fallback(source: str, tmp_dir: Path) -> dict[str, Any]:
 
     if source_url:
         source_url = _resolve_share_link(source_url, site)
+        if CHANNEL_URL_RE.match(source_url):
+            raise UnsupportedLinkError()
 
     # Yandex Music + token: use official API first (no CDN rate limits)
     if site == "yandex_music" and source_url and YA_TOKEN:
@@ -3193,6 +3226,9 @@ def download_audio_with_fallback(source: str, tmp_dir: Path) -> dict[str, Any]:
                 js=js,
             )
         except DownloadError as e:
+            # A Yandex track is unknown to yt-dlp until its album is found, and that may have failed just now.
+            if _looks_like_unsupported_link(str(e)) and "/track/" not in str(source_url):
+                raise UnsupportedLinkError() from e
             last_err = e
             last_err_text = str(e)
             logger.warning("[music:%s] yt-dlp DownloadError: %s", site, e)
@@ -5277,6 +5313,16 @@ def _is_music_forcereply(message: Any) -> bool:
     return "Напиши название трека" in reply_text
 
 
+async def _refuse_link(message: Any) -> None:
+    """In a group a link may be meant for people, so only a private chat gets an answer."""
+    host = _url_host(message.text)
+    if host is None:
+        return
+    logger.info("Ссылка не поддерживается (%s)", host)
+    if message.chat.type == "private":
+        await message.reply_text(str(UnsupportedLinkError()))
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Обрабатывает сообщения, сохраняет chat_id и загружает видео/медиа или музыку."""
     if update.message is None or update.message.text is None:
@@ -5342,8 +5388,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     save_user(chat_id)
 
-    # 4) In private chats: any non-URL text → music search (outside sema — no download)
-    if update.message.chat.type == "private" and not _looks_like_url(text) and not _extract_inline_music_source(text):
+    # 4) In private chats: any text without a link → music search (outside sema — no download)
+    if update.message.chat.type == "private" and not _url_host(text) and not _extract_inline_music_source(text):
         allowed, retry_after = _check_rate_limit(requester_id, chat_id, scope="search")
         if not allowed:
             await update.message.reply_text(
@@ -5370,13 +5416,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     music_source = _extract_inline_music_source(text)
     is_video = _looks_like_supported_video_url(text)
-    if music_source or is_video:
-        allowed, retry_after = _check_rate_limit(requester_id, chat_id)
-        if not allowed:
-            await update.message.reply_text(
-                f"Слишком много запросов. Попробуй через {int(retry_after)} сек."
-            )
-            return
+    if not music_source and not is_video:
+        await _refuse_link(update.message)
+        return
+    allowed, retry_after = _check_rate_limit(requester_id, chat_id)
+    if not allowed:
+        await update.message.reply_text(
+            f"Слишком много запросов. Попробуй через {int(retry_after)} сек."
+        )
+        return
 
     async with sema:
         # 1) Music URLs and /music routed audio-only requests
@@ -5384,6 +5432,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             try:
                 entry = await _get_or_download_audio_entry(music_source, requester_id=requester_id)
                 await send_cache_entry(update, context, entry)
+            except UnsupportedLinkError:
+                await _refuse_link(update.message)
             except ValueError as e:
                 await update.message.reply_text(str(e))
             except Exception as e:
@@ -5405,18 +5455,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     _spawn_bg_task(_remove_caption_after(
                         context.bot, update.message.chat_id, msg_id, AD_VIDEO_DELAY_SEC,
                     ))
+            except UnsupportedLinkError:
+                await _refuse_link(update.message)
             except ValueError as e:
                 await update.message.reply_text(str(e))
             except Exception as e:
                 logger.error(f"Ошибка: {e}")
                 await update.message.reply_text(_user_friendly_download_error(e, "video"))
-            return
-
-        # Otherwise ignore
-        host = _url_host(text)
-        if host:
-            logger.info("Ссылка не поддерживается, игнорирую (%s)", host)
-        return
 
 
 # -------------------------

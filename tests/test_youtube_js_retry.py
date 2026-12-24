@@ -24,7 +24,8 @@ from yt_dlp.utils import DownloadError
 
 MAIN_PY = Path(__file__).resolve().parent.parent / "main.py"
 NAMES = {
-    "UserFacingDownloadError", "YOUTUBE_SITES", "_ytdlp_common_opts",
+    "UserFacingDownloadError", "UnsupportedLinkError", "YOUTUBE_SITES", "CHANNEL_URL_RE", "_ytdlp_common_opts",
+    "_looks_like_unsupported_link", "WWW_ONLY_RE",
     "download_media_with_fallback", "download_audio_with_fallback",
 }
 FORBIDDEN = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
