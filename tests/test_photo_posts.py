@@ -1,16 +1,17 @@
 """
-Offline checks for Instagram photos in main.py — no outside network.
+Offline checks for photo posts of Instagram and TikTok in main.py — no outside network.
 
 A photo post and a carousel of photos and videos must come out whole, in the order of the post,
-photos in full size, and reach the chat as one album, or two if there are more than ten of them.
-Real yt-dlp with its real Instagram extractor and real python-telegram-bot: only the answers of
-Instagram and Telegram are made up (same shape as the real ones), media are served by a local HTTP server.
+photos in full size, and reach the chat as one album, or several if there are more than ten of them.
+Real yt-dlp with its real extractors and real python-telegram-bot: only the answers of Instagram, TikTok
+and Telegram are made up (same shape as the real ones), media are served by a local HTTP server.
 
 Exit code: 0 — all passed, 1 — at least one case failed (details in stdout).
 """
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import sys
 import tempfile
@@ -25,7 +26,8 @@ import yt_dlp
 from telegram import Bot, Chat, Message, Update
 from telegram.error import TelegramError
 from telegram.request import BaseRequest
-from yt_dlp.extractor import instagram
+from yt_dlp.extractor import instagram, tiktok
+from yt_dlp.networking import Response
 
 from main_parts import load
 
@@ -60,10 +62,39 @@ class InstagramIE(instagram.InstagramIE):
         return {"data": {"xig_polaris_media": {"if_not_gated_logged_out": self.post}}} if "graphql" in url else {}
 
 
+class TikTokUserIE(tiktok.TikTokUserIE):
+    """A profile with fifty videos; remembers how many of them were looked at."""
+
+    videos: list[dict[str, Any]] = []
+    looked_at = 0
+
+    def _real_extract(self, url):
+        def look():
+            for video in self.videos:
+                TikTokUserIE.looked_at += 1
+                yield video
+
+        return self.playlist_result(look(), "someone")
+
+
 class OfflineYDL(yt_dlp.YoutubeDL):
+    tiktok_page = ""
+
     def __init__(self, params):
         super().__init__(params, auto_init=False)
-        self.add_info_extractor(InstagramIE())
+        for extractor in (InstagramIE, tiktok.TikTokIE, tiktok.TikTokVMIE, TikTokUserIE):
+            self.add_info_extractor(extractor())
+
+    def to_stderr(self, *_, **__):
+        pass  # the errors expected here are compared, not read
+
+    def urlopen(self, req):
+        """TikTok's side: a short link leads to a photo post, any other one has the same page."""
+        url = req if isinstance(req, str) else req.url
+        if "tiktok.com/" not in url:
+            return super().urlopen(req)
+        final = "https://www.tiktok.com/@someone/photo/1?_r=1" if "//vt." in url else url
+        return Response(io.BytesIO(self.tiktok_page.encode()), final, {"Content-Type": "text/html"})
 
 
 class Telegram(BaseRequest):
@@ -133,8 +164,21 @@ def main() -> int:
         ]}
 
     def download(*media: dict[str, Any], link: str = "p", **settings: Any) -> Any:
-        """Names of the files that came out for a post of these media, or the error."""
+        """Names of the files that came out for an Instagram post of these media, or the error."""
         InstagramIE.post = media[0] if len(media) == 1 else {"pk": 1, "carousel_media": list(media)}
+        return fetch(f"https://www.instagram.com/{link}/A1/", "instagram", **settings)
+
+    def tiktok_post(link: str, *photos: str, status: int = 0, **post: Any) -> Any:
+        """The same for a TikTok post of these photos. Every photo is told with two addresses, as in the real page."""
+        images = [{"imageURL": {"urlList": [f"{base}/9/{name}", f"{base}/9/{name}-mirror"]}} for name in photos]
+        if images:
+            post |= {"imagePost": {"images": images}, "video": {"id": "1", "duration": 0, "playAddr": ""}}
+        detail = {"statusCode": status, "itemInfo": {"itemStruct": {"id": "1", "desc": "", **post}}}
+        page = json.dumps({"__DEFAULT_SCOPE__": {"webapp.video-detail": detail}})
+        OfflineYDL.tiktok_page = f'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{page}</script>'
+        return fetch(link, "tiktok")
+
+    def fetch(url: str, site: str, **settings: Any) -> Any:
         run = load(
             "_download_media_with_cookie", YoutubeDL=OfflineYDL, MAX_SIZE_MB=1, MAX_DOWNLOAD_SEC=60,
             MAX_DURATION_SEC=600, MAX_ITEMS_PER_LINK=10, MERGE_OUTPUT_FORMAT="mp4",
@@ -144,12 +188,12 @@ def main() -> int:
         )["_download_media_with_cookie"]
         with tempfile.TemporaryDirectory() as tmp:
             try:
-                files = run(f"https://www.instagram.com/{link}/A1/", Path(tmp), cookiefile=None, site="instagram")["files"]
+                files = run(url, Path(tmp), cookiefile=None, site=site)["files"]
                 return [Path(file).read_bytes().rstrip(b"\0").decode() for file in files]
             except yt_dlp.utils.YoutubeDLError as exc:
                 return f"{type(exc).__name__}: {exc}"
 
-    def keep(link: str, count: int) -> list[str]:
+    def keep(url: str, count: int) -> list[str]:
         """Names of the files that are left for sending if so many were downloaded from the link."""
 
         def fetched(_url, workdir, *_):
@@ -165,7 +209,7 @@ def main() -> int:
                 _cache_index={}, _cache_count=lambda *_: None, _get_or_create_lock=lambda _: asyncio.Lock(),
                 _write_cache_entry=lambda _: None, _purge_cache_entry=lambda _: None,
                 _metrics_inc=lambda *_: None, _metrics_observe=lambda *_: None,
-            )["_get_or_download_media_entry"](f"https://www.instagram.com/{link}/", requester_id=None))
+            )["_get_or_download_media_entry"](url, requester_id=None))
         return [item["local_filename"] for item in entry["items"]]
 
     def send(*suffixes: str, by_id: bool = False, **refusals: tuple[int, dict[str, Any]]) -> Any:
@@ -205,6 +249,11 @@ def main() -> int:
 
     whole = "{}.jpg?stp=whole".format
     long_post = [f"{letter}1" for letter in "LKJIHGFEDCBA"]
+    longest_tiktok = [f"p{number}" for number in range(35, 0, -1)]
+    TikTokUserIE.videos = [
+        {"id": f"v{number:02}", "title": "", "formats": [{"format_id": "0", "ext": "mp4", "url": f"{base}/9/v{number:02}"}]}
+        for number in range(50)
+    ]
 
     def ids(count: int) -> list[str]:
         return [f"id{number}" for number in range(count)]
@@ -223,9 +272,25 @@ def main() -> int:
         "a reel without a file: an error, not its cover": (type(download(photo("A1"), link="reel")), str),
         "a post of twelve: every item, in the order of the post": (
             download(*map(photo, long_post)), [whole(code) for code in long_post]),
-        "a post of twelve: nothing is cut off before sending": (len(keep("p/A1", 12)), 12),
-        "a shared link to a post of twelve: the same": (len(keep("share/A1", 12)), 12),
-        "stories are still limited by the setting": (len(keep("stories/someone", 12)), 10),
+        "a post of twelve: nothing is cut off before sending": (len(keep("https://www.instagram.com/p/A1/", 12)), 12),
+        "a shared link to a post of twelve: the same": (len(keep("https://www.instagram.com/share/A1/", 12)), 12),
+        "stories are still limited by the setting": (len(keep("https://www.instagram.com/stories/someone/", 12)), 10),
+        "a TikTok photo post: every photo, in the order of the post": (
+            tiktok_post("https://www.tiktok.com/@someone/photo/1", "C", "A", "B"), ["C", "A", "B"]),
+        "the same by a short link, as many as TikTok allows": (
+            tiktok_post("https://vt.tiktok.com/ZS1/", *longest_tiktok), longest_tiktok),
+        "nothing of it is cut off before sending": (
+            [len(keep(f"https://{link}/", 35)) for link in ("vt.tiktok.com/ZS1", "www.tiktok.com/t/ZS1", "www.tiktok.com/@a/photo/1")],
+            [35] * 3),
+        "a TikTok video is still a video": (
+            tiktok_post("https://www.tiktok.com/@someone/video/1", video={"playAddr": f"{base}/9/video", "duration": 5}), ["video"]),
+        "a photo link that has a video behind it": (
+            tiktok_post("https://www.tiktok.com/@someone/photo/1", video={"playAddr": f"{base}/9/video", "duration": 5}), ["video"]),
+        "a photo post for friends only: an error that tells why": (
+            "do not have permission" in str(tiktok_post("https://www.tiktok.com/@someone/photo/1", "A", status=10222)), True),
+        "a profile: as many videos as the setting allows": (
+            fetch("https://www.tiktok.com/@someone", "tiktok"), [f"v{number:02}" for number in range(10)]),
+        "the rest of the profile is not even looked at": (TikTokUserIE.looked_at, 10),
         "a photo with an ad is sent as a photo": (send(".jpg"), ([(["photo"], "ad")], 100, ["id0"], [])),
         "the same photo sent again by its id": (send(".jpg", by_id=True), ([(["photo"], "ad")], 100, ["id0"], [])),
         "a video with an ad is still sent as a video": (send(".mp4"), ([(["video"], "ad")], 100, ["id0"], [])),

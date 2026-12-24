@@ -2072,35 +2072,61 @@ def _filter_entries_by_id(info: Any, wanted_id: str) -> Any:
 
 
 
-# Instagram allows up to 20 photos and videos in a post.
-INSTAGRAM_POST_ITEMS = 20
+# Instagram allows up to 20 photos and videos in a post, TikTok up to 35 photos.
+POST_ITEMS = 35
+POST_URL_RE = re.compile(
+    r"instagram\.com/(?:[^/]+/)?(?:p|reels?|tv|share)/|v[mt]\.tiktok\.com/|tiktok\.com/(?:t|@[^/]*/photo)/", re.I
+)
 
 
 def _max_items(url: str) -> int:
-    """How many items of a link to take: an Instagram post comes whole, the rest is up to the setting."""
-    if re.search(r"instagram\.com/(?:[^/]+/)?(?:p|reels?|tv|share)/", url, re.I):
-        return INSTAGRAM_POST_ITEMS
-    return max(1, min(MAX_ITEMS_PER_LINK, 50))
+    """How many items of a link to take: a post comes whole, the rest is up to the setting."""
+    return POST_ITEMS if POST_URL_RE.search(url) else max(1, min(MAX_ITEMS_PER_LINK, 50))
 
 
 PHOTO_FORMAT_ID = "photo"
 
 
-def _offer_photos(info: Any) -> None:
-    """Give every Instagram photo a format, so that yt-dlp downloads it like a video.
+def _photo_format(url: str) -> dict[str, Any]:
+    """With a format yt-dlp downloads a photo like a video."""
+    return {"format_id": PHOTO_FORMAT_ID, "url": url, "ext": "jpg", "vcodec": "none", "acodec": "none"}
 
-    For yt-dlp a photo is a post without formats. Its pictures are among the thumbnails:
-    the last one is whole and in full size, the others are shrunk or cropped.
+
+def _offer_photos(info: Any) -> None:
+    """Give every Instagram photo a format: for yt-dlp a photo is a post without them.
+
+    Its pictures are among the thumbnails: the last one is whole and in full size,
+    the others are shrunk or cropped.
     """
     for entry in _iter_entries(info):
         if not entry.get("formats") and entry.get("thumbnails"):
-            entry["formats"] = [{
-                "format_id": PHOTO_FORMAT_ID,
-                "url": entry["thumbnails"][-1]["url"],
-                "ext": "jpg",
-                "vcodec": "none",
-                "acodec": "none",
-            }]
+            entry["formats"] = [_photo_format(entry["thumbnails"][-1]["url"])]
+
+
+def _add_tiktok_photos(ydl: YoutubeDL) -> None:
+    """Teach ydl the photo posts of TikTok: it knows only the videos.
+
+    A photo post opens like a video, and its photos are in the same data of the page.
+    """
+    try:
+        from yt_dlp.extractor.tiktok import TikTokIE
+    except ImportError as e:
+        logger.warning("Фото-посты TikTok недоступны с этой версией yt-dlp: %s", e)
+        return
+
+    class TikTokPhotoIE(TikTokIE):
+        _VALID_URL = r"https?://(?:www\.)?tiktok\.com/@(?P<user_id>[\w.-]+)?/photo/(?P<id>\d+)"
+
+        def _parse_aweme_video_web(self, post, url, video_id, **kwargs):
+            if not post.get("imagePost"):
+                return super()._parse_aweme_video_web(post, url, video_id, **kwargs)
+            title = post.get("desc") or video_id
+            return self.playlist_result([
+                {"id": f"{video_id}_{number}", "title": title, "formats": [_photo_format(image["imageURL"]["urlList"][0])]}
+                for number, image in enumerate(post["imagePost"]["images"], 1)
+            ], video_id, title)
+
+    ydl.add_info_extractor(TikTokPhotoIE())
 
 
 def _check_duration_limit(info: Any) -> None:
@@ -2162,14 +2188,11 @@ def _download_media_with_cookie(
         opts["progress_hooks"] = [guard]
         # It would skip a big file silently; the guard raises FileTooBigError instead.
         opts.pop("max_filesize")
+        opts["noplaylist"] = site != "instagram"
+        opts["playlistend"] = _max_items(url)
         if site == "instagram":
-            opts["noplaylist"] = False
-            opts["playlistend"] = _max_items(url)
             opts["ignore_no_formats_error"] = True  # photos get theirs from _offer_photos
-            fmt = f"{fmt}/{PHOTO_FORMAT_ID}"
-        else:
-            opts["noplaylist"] = True
-        opts["format"] = fmt
+        opts["format"] = f"{fmt}/{PHOTO_FORMAT_ID}"
         opts["merge_output_format"] = MERGE_OUTPUT_FORMAT
         return opts
 
@@ -2181,6 +2204,8 @@ def _download_media_with_cookie(
                 _offer_photos(info)
             info = ydl.process_ie_result(info, download=False)
         else:
+            if site == "tiktok":
+                _add_tiktok_photos(ydl)
             info = ydl.extract_info(url, download=False)
 
         # If it's an Instagram story link with explicit id, try to download exactly that story

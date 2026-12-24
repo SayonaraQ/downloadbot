@@ -8,7 +8,7 @@ Telegram-бот для скачивания и отправки медиа из 
 
 - Instagram Reels, посты и карусели с фото и видео, сторис с видео.
 - YouTube и YouTube Shorts.
-- TikTok и короткие ссылки `vt.tiktok.com`.
+- TikTok: видео и фото-посты, в том числе по коротким ссылкам `vt.tiktok.com`.
 - VK, `vk.cc` и `vkvideo.ru`.
 - Яндекс.Музыка и SoundCloud по ссылке.
 - `/music <ссылка>` для скачивания только звука из YouTube, Яндекс.Музыки или SoundCloud.
@@ -201,7 +201,7 @@ TRY_NO_COOKIES_FIRST=1
 - `MAX_CONCURRENT_DOWNLOADS` - максимум параллельных скачиваний.
 - `MAX_DURATION_SEC` - максимум длительности видео.
 - `MAX_SIZE_MB` - максимум размера файла для скачивания и отправки.
-- `MAX_ITEMS_PER_LINK` - максимум элементов из плейлиста или сторис. Пост Instagram приходит целиком, до 20 вложений.
+- `MAX_ITEMS_PER_LINK` - максимум элементов из плейлиста, профиля или сторис. Посты Instagram (до 20 вложений) и фото-посты TikTok (до 35) приходят целиком.
 - `TRY_NO_COOKIES_FIRST` - сначала пробовать скачать без cookies, затем с cookies.
 
 ### iPhone-совместимость
