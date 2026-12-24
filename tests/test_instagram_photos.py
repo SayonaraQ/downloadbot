@@ -2,9 +2,9 @@
 Offline checks for Instagram photos in main.py — no outside network.
 
 A photo post and a carousel of photos and videos must come out whole, in the order of the post,
-photos in full size, and reach the chat as one album. Real yt-dlp with its real Instagram extractor
-and real python-telegram-bot: only the answers of Instagram and Telegram are made up (same shape as
-the real ones), media are served by a local HTTP server.
+photos in full size, and reach the chat as one album, or two if there are more than ten of them.
+Real yt-dlp with its real Instagram extractor and real python-telegram-bot: only the answers of
+Instagram and Telegram are made up (same shape as the real ones), media are served by a local HTTP server.
 
 Exit code: 0 — all passed, 1 — at least one case failed (details in stdout).
 """
@@ -23,6 +23,7 @@ from typing import Any
 
 import yt_dlp
 from telegram import Bot, Chat, Message, Update
+from telegram.error import TelegramError
 from telegram.request import BaseRequest
 from yt_dlp.extractor import instagram
 
@@ -70,8 +71,10 @@ class Telegram(BaseRequest):
 
     read_timeout = 5
 
-    def __init__(self):
+    def __init__(self, refusals: dict[int, tuple[int, dict[str, Any]]]):
         self.sent: list[tuple[list[str], Any]] = []
+        self.refusals = refusals  # number of the request: HTTP status and "parameters" of the answer
+        self.requests = 0
 
     async def initialize(self):
         pass
@@ -80,20 +83,33 @@ class Telegram(BaseRequest):
         pass
 
     async def do_request(self, url, method, request_data=None, **_):
+        self.requests += 1
+        if self.requests in self.refusals:
+            status, parameters = self.refusals[self.requests]
+            return status, json.dumps({"ok": False, "description": "refused", "parameters": parameters}).encode()
         fields, files = request_data.json_parameters, request_data.multipart_data or {}
-        kinds, caption = [url.rsplit("/send", 1)[1].lower()], fields.get("caption")
-        if kinds == ["mediagroup"]:
+        kind = url.rsplit("/send", 1)[1].lower()
+        if kind == "mediagroup":
             media = json.loads(fields["media"])
-            if any(m.get("media", "").removeprefix("attach://") not in files for m in media):
+            if not 2 <= len(media) <= 10:
+                return 400, b'{"ok": false, "description": "Bad Request: wrong number of files in an album"}'
+            media = [(m["type"], m["media"], m.get("caption")) for m in media]
+        else:
+            media = [(kind, fields.get(kind, f"attach://{kind}"), fields.get("caption"))]
+        messages = []
+        for number, (kind, source, _) in enumerate(media):
+            name = source.removeprefix("attach://")
+            if name != source and name not in files:
                 return 400, b'{"ok": false, "description": "Can\'t parse inputmedia: media not found"}'
-            kinds, caption = [m["type"] for m in media], media[0].get("caption")
-        self.sent.append((kinds, caption))
-        file = {"file_id": "new", "file_unique_id": "new", "width": 1, "height": 1, "duration": 1}
-        messages = [
-            {"message_id": 7 + i, "date": 0, "chat": {"id": 1, "type": "private"}, kind: [file] if kind == "photo" else file}
-            for i, kind in enumerate(kinds)
-        ]
-        return 200, json.dumps({"ok": True, "result": messages if len(kinds) > 1 else messages[0]}).encode()
+            # A file gets an id that tells its content, so a mix-up is seen.
+            file_id = source if name == source else files[name][1].decode()
+            file = {"file_id": file_id, "file_unique_id": file_id, "width": 1, "height": 1, "duration": 1}
+            messages.append({
+                "message_id": 100 * len(self.sent) + 100 + number, "date": 0, "chat": {"id": 1, "type": "private"},
+                kind: [file] if kind == "photo" else file,
+            })
+        self.sent.append(([kind for kind, *_ in media], media[0][2]))
+        return 200, json.dumps({"ok": True, "result": messages if len(media) > 1 else messages[0]}).encode()
 
 
 def main() -> int:
@@ -133,30 +149,66 @@ def main() -> int:
             except yt_dlp.utils.YoutubeDLError as exc:
                 return f"{type(exc).__name__}: {exc}"
 
-    def send(*suffixes: str, file_id: str | None = None) -> Any:
-        """How files with an ad under them are sent: the messages, id of the one with the ad, ids of the files."""
-        telegram = Telegram()
+    def keep(link: str, count: int) -> list[str]:
+        """Names of the files that are left for sending if so many were downloaded from the link."""
+
+        def fetched(_url, workdir, *_):
+            files = [workdir / f"{number:02}.jpg" for number in range(count)]
+            for file in files:
+                file.touch()
+            return {"files": files}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = asyncio.run(load(
+                "_get_or_download_media_entry", download_media_with_fallback=fetched, MAX_ITEMS_PER_LINK=10,
+                CACHE_TTL_SECONDS=1, _cache_dir_for_key=lambda _: Path(tmp), _cache_key=lambda _: "key",
+                _cache_index={}, _cache_count=lambda *_: None, _get_or_create_lock=lambda _: asyncio.Lock(),
+                _write_cache_entry=lambda _: None, _purge_cache_entry=lambda _: None,
+                _metrics_inc=lambda *_: None, _metrics_observe=lambda *_: None,
+            )["_get_or_download_media_entry"](f"https://www.instagram.com/{link}/", requester_id=None))
+        return [item["local_filename"] for item in entry["items"]]
+
+    def send(*suffixes: str, by_id: bool = False, **refusals: tuple[int, dict[str, Any]]) -> Any:
+        """How files with an ad under them are sent: the messages, id of the one with the ad, ids of the files, waits.
+
+        refusals: request2=(429, {"retry_after": 30}) — Telegram refuses the second request.
+        """
+        telegram = Telegram({int(name.removeprefix("request")): answer for name, answer in refusals.items()})
         bot = Bot("1:token", request=telegram, get_updates_request=telegram)
         message = Message(1, datetime.now(), Chat(1, "private"))
         message.set_bot(bot)
+        waits: list[float] = []
+
+        async def sleep(seconds: float) -> None:
+            waits.append(seconds)
+
         with tempfile.TemporaryDirectory() as tmp:
             run = load(
                 "send_cache_entry", _cache_dir_for_key=lambda _: Path(tmp), _write_cache_entry=lambda _: None,
                 _video_upload_kwargs=lambda _: {}, _build_ad_caption=None, _build_ad_video_caption=lambda: ("ad", "HTML"),
+                asyncio=SimpleNamespace(sleep=sleep),
             )["send_cache_entry"]
             items = []
             for number, suffix in enumerate(suffixes):
-                Path(tmp, f"{number}{suffix}").write_bytes(b"x")
+                Path(tmp, f"{number}{suffix}").write_text(f"id{number}")
                 items.append({
                     "kind": "photo" if suffix == ".jpg" else "video",
-                    "local_filename": f"{number}{suffix}", "tg_file_id": file_id,
+                    "local_filename": f"{number}{suffix}", "tg_file_id": f"id{number}" if by_id else None,
                 })
-            message_id = asyncio.run(run(
-                Update(1, message=message), SimpleNamespace(bot=bot), {"key": "k", "items": items}, video_caption="ad",
-            ))
-        return telegram.sent, message_id, [item["tg_file_id"] for item in items]
+            try:
+                message_id = asyncio.run(run(
+                    Update(1, message=message), SimpleNamespace(bot=bot), {"key": "k", "items": items}, video_caption="ad",
+                ))
+            except TelegramError as exc:
+                return telegram.sent, f"{type(exc).__name__}: {exc}", [], waits
+        return telegram.sent, message_id, [item["tg_file_id"] for item in items], waits
 
     whole = "{}.jpg?stp=whole".format
+    long_post = [f"{letter}1" for letter in "LKJIHGFEDCBA"]
+
+    def ids(count: int) -> list[str]:
+        return [f"id{number}" for number in range(count)]
+
     cases = {
         "a photo: the whole picture in full size": (download(photo("A1")), [whole("A1")]),
         "a carousel of photos and videos: everything, in the order of the post": (
@@ -166,10 +218,29 @@ def main() -> int:
         "photos do not depend on the format setting": (
             download(photo("A1"), INSTAGRAM_VIDEO_FORMAT="best[ext=mp4]"), [whole("A1")]),
         "a reel without a file: an error, not its cover": (type(download(photo("A1"), link="reel")), str),
-        "a photo with an ad is sent as a photo": (send(".jpg"), ([(["photo"], "ad")], 7, ["new"])),
-        "the same photo sent again by its id": (send(".jpg", file_id="id"), ([(["photo"], "ad")], 7, ["new"])),
-        "a video with an ad is still sent as a video": (send(".mp4"), ([(["video"], "ad")], 7, ["new"])),
-        "a carousel is one album": (send(".jpg", ".mp4"), ([(["photo", "video"], "ad")], 7, ["new", "new"])),
+        "a post of twelve: every item, in the order of the post": (
+            download(*map(photo, long_post)), [whole(code) for code in long_post]),
+        "a post of twelve: nothing is cut off before sending": (len(keep("p/A1", 12)), 12),
+        "a shared link to a post of twelve: the same": (len(keep("share/A1", 12)), 12),
+        "stories are still limited by the setting": (len(keep("stories/someone", 12)), 10),
+        "a photo with an ad is sent as a photo": (send(".jpg"), ([(["photo"], "ad")], 100, ["id0"], [])),
+        "the same photo sent again by its id": (send(".jpg", by_id=True), ([(["photo"], "ad")], 100, ["id0"], [])),
+        "a video with an ad is still sent as a video": (send(".mp4"), ([(["video"], "ad")], 100, ["id0"], [])),
+        "a carousel is one album": (
+            send(".jpg", ".mp4"), ([(["photo", "video"], "ad")], 100, ["id0", "id1"], [])),
+        "ten are still one album": (send(*[".jpg"] * 10), ([(["photo"] * 10, "ad")], 100, ids(10), [])),
+        "eleven are two albums, the ad is under the first": (
+            send(*[".jpg"] * 11), ([(["photo"] * 6, "ad"), (["photo"] * 5, None)], 100, ids(11), [])),
+        "twenty sent again by their ids": (
+            send(*[".jpg"] * 20, by_id=True), ([(["photo"] * 10, "ad"), (["photo"] * 10, None)], 100, ids(20), [])),
+        "Telegram asks to wait before the second album: it comes later, whole": (
+            send(*[".jpg"] * 11, request2=(429, {"retry_after": 30})),
+            ([(["photo"] * 6, "ad"), (["photo"] * 5, None)], 100, ids(11), [30.5])),
+        "an album is too big and goes one by one, Telegram asks to wait: nothing is lost": (
+            send(".mp4", ".mp4", request1=(413, {}), request3=(429, {"retry_after": 5})),
+            ([(["video"], "ad"), (["video"], None)], 100, ids(2), [5.5])),
+        "Telegram asks to wait for an hour: the bot does not": (
+            send(".jpg", ".jpg", request1=(429, {"retry_after": 3600}))[3], []),
     }
     failures = 0
     for name, (got, expected) in cases.items():

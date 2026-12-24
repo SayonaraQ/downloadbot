@@ -3,6 +3,7 @@ import hashlib
 import http.cookiejar as cookiejar
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -13,8 +14,9 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack
+from itertools import batched
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Awaitable, Callable, Iterable
 from urllib.parse import urljoin
 
 import requests
@@ -58,6 +60,7 @@ from telegram import (
     LinkPreviewOptions,
     Update,
 )
+from telegram.constants import MediaGroupLimit
 from telegram.error import BadRequest, Forbidden, RetryAfter
 from telegram.ext import (
     Application,
@@ -2069,6 +2072,17 @@ def _filter_entries_by_id(info: Any, wanted_id: str) -> Any:
 
 
 
+# Instagram allows up to 20 photos and videos in a post.
+INSTAGRAM_POST_ITEMS = 20
+
+
+def _max_items(url: str) -> int:
+    """How many items of a link to take: an Instagram post comes whole, the rest is up to the setting."""
+    if re.search(r"instagram\.com/(?:[^/]+/)?(?:p|reels?|tv|share)/", url, re.I):
+        return INSTAGRAM_POST_ITEMS
+    return max(1, min(MAX_ITEMS_PER_LINK, 50))
+
+
 PHOTO_FORMAT_ID = "photo"
 
 
@@ -2150,7 +2164,7 @@ def _download_media_with_cookie(
         opts.pop("max_filesize")
         if site == "instagram":
             opts["noplaylist"] = False
-            opts["playlistend"] = max(1, min(MAX_ITEMS_PER_LINK, 50))
+            opts["playlistend"] = _max_items(url)
             opts["ignore_no_formats_error"] = True  # photos get theirs from _offer_photos
             fmt = f"{fmt}/{PHOTO_FORMAT_ID}"
         else:
@@ -2367,6 +2381,22 @@ async def _send_single_item(
         return msg.document.file_id, msg.message_id
 
 
+FLOOD_WAIT_MAX_SEC = 60
+
+
+async def _send_patiently(send: Callable[[], Awaitable[Any]]) -> Any:
+    """Call send; if Telegram refuses because it is too often, wait as long as it asks and call once more."""
+    try:
+        return await send()
+    except RetryAfter as e:
+        delay = float(e.retry_after) + 0.5
+        if delay > FLOOD_WAIT_MAX_SEC:
+            raise
+        logger.info("Telegram просит подождать, повторю отправку через %.0f с", delay)
+        await asyncio.sleep(delay)
+        return await send()
+
+
 async def _send_media_group(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -2439,7 +2469,7 @@ async def _send_media_group(
                 else:
                     media_group.append(InputMediaVideo(media=file_id, caption=_cap(i), parse_mode=_pm(i), supports_streaming=True))
 
-            msgs = await context.bot.send_media_group(chat_id=chat_id, media=media_group)
+            msgs = await _send_patiently(lambda: context.bot.send_media_group(chat_id=chat_id, media=media_group))
             first_msg_id = msgs[0].message_id if msgs else None
             return [it["tg_file_id"] for it in items], first_msg_id
 
@@ -2465,7 +2495,7 @@ async def _send_media_group(
                         **_video_upload_kwargs(path),
                     ))
 
-            msgs = await context.bot.send_media_group(chat_id=chat_id, media=media_group)
+            msgs = await _send_patiently(lambda: context.bot.send_media_group(chat_id=chat_id, media=media_group))
 
         # Extract returned file_ids
         out_ids: list[str] = []
@@ -2489,7 +2519,7 @@ async def _send_media_group(
     first_msg_id: int | None = None
     for i, it in enumerate(items):
         try:
-            fid, mid = await _send_one(it, i=i)
+            fid, mid = await _send_patiently(lambda: _send_one(it, i=i))
             out.append(fid)
             if i == 0 and mid:
                 first_msg_id = mid
@@ -2530,20 +2560,27 @@ async def send_cache_entry(
     first_caption_message_id: int | None = None
     caption_used = False
 
-    # Multiple photo/video → album
-    album_candidates = [x for x in send_items if x["kind"] in {"photo", "video"}]
-    if len(album_candidates) == len(send_items) and 1 < len(send_items) <= 10:
+    # Several photos and videos → albums. Telegram takes 2 to 10 files into one, so the albums
+    # are of even size: 11 files make 6 and 5, not 10 and a lone one.
+    if len(send_items) > 1 and all(x["kind"] in {"photo", "video"} for x in send_items):
         vid_ad = _build_ad_video_caption() if video_caption else None
-        file_ids, first_msg_id = await _send_media_group(
-            update, context, items=send_items,
-            caption=vid_ad[0] if vid_ad else None,
-            parse_mode=vid_ad[1] if vid_ad else None,
-        )
+        albums = math.ceil(len(send_items) / MediaGroupLimit.MAX_MEDIA_LENGTH)
+        file_ids: list[str] = []
+        for n, album in enumerate(batched(send_items, math.ceil(len(send_items) / albums))):
+            ad = vid_ad if n == 0 else None  # under the first album only
+            ids, first_msg_id = await _send_media_group(
+                update, context, items=list(album),
+                caption=ad[0] if ad else None,
+                parse_mode=ad[1] if ad else None,
+            )
+            file_ids += ids
+            if n == 0:
+                first_caption_message_id = first_msg_id
         for i, fid in enumerate(file_ids):
             if fid:
                 items[i]["tg_file_id"] = fid
         _write_cache_entry(entry)
-        return first_msg_id
+        return first_caption_message_id
 
     chat_id = update.effective_chat.id
 
@@ -4380,7 +4417,7 @@ async def _get_or_download_media_entry(
             )
 
             files = [Path(p) for p in result["files"]]
-            files = files[:max(1, min(MAX_ITEMS_PER_LINK, 10_000))]
+            files = files[:_max_items(url)]
 
             cache_dir = _cache_dir_for_key(key)
             cache_dir.mkdir(parents=True, exist_ok=True)
