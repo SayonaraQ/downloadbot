@@ -215,7 +215,7 @@ def main() -> int:
             run = load(
                 "send_cache_entry", _cache_dir_for_key=lambda _: Path(tmp), _write_cache_entry=lambda _: None,
                 _video_upload_kwargs=lambda _: {}, _build_ad_caption=None, _build_ad_video_caption=lambda: ("ad", "HTML"),
-                asyncio=SimpleNamespace(sleep=sleep),
+                asyncio=SimpleNamespace(sleep=sleep, to_thread=asyncio.to_thread),
             )["send_cache_entry"]
             items = []
             for number, suffix in enumerate(suffixes):

@@ -1728,7 +1728,30 @@ def _positive_int(value: Any) -> int | None:
     return number if number > 0 else None
 
 
-def _video_upload_kwargs(path: Path | None) -> dict[str, int]:
+TELEGRAM_PARSES_VIDEO_BYTES = 10_000_000  # measured on 2026-12-25: it still parses 10.2 MB, but not 10.7 MB
+
+
+def _video_preview(path: Path) -> bytes | None:
+    """A frame of the video as Telegram takes it: JPEG with sides up to 320."""
+    command = [
+        "ffmpeg", "-v", "error",
+        "-ss", "1", "-i", str(path), "-frames:v", "1",  # not the first frame: many videos begin with darkness
+        "-vf", "scale=320:320:force_original_aspect_ratio=decrease", "-f", "mjpeg", "-",
+    ]
+    try:
+        result = subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.warning("Не удалось сделать превью %s: %s", path.name, e)
+        return None
+    return result.stdout or None
+
+
+def _video_upload_kwargs(path: Path | None) -> dict[str, Any]:
+    """What Telegram has to be told about a video.
+
+    It finds out all of this itself, but only for files up to TELEGRAM_PARSES_VIDEO_BYTES.
+    A larger one that comes without it is an empty square of 0 seconds in the chat.
+    """
     if path is None:
         return {}
 
@@ -1746,16 +1769,23 @@ def _video_upload_kwargs(path: Path | None) -> dict[str, int]:
     if not isinstance(video_stream, dict):
         return {}
 
-    result: dict[str, int] = {}
+    result: dict[str, Any] = {}
     width = _positive_int(video_stream.get("width"))
     height = _positive_int(video_stream.get("height"))
     if width and height:
+        # a phone held upright writes a lying picture and a note that it has to be turned
+        turn = next((data["rotation"] for data in video_stream.get("side_data_list") or [] if data.get("rotation")), 0)
+        if turn % 180:
+            width, height = height, width
         result.update({"width": width, "height": height})
 
     format_info = probe.get("format") or {}
     duration = _positive_int(format_info.get("duration") or video_stream.get("duration"))
     if duration:
         result["duration"] = duration
+
+    if path.stat().st_size > TELEGRAM_PARSES_VIDEO_BYTES:
+        result["thumbnail"] = _video_preview(path)
 
     return result
 
@@ -2509,7 +2539,7 @@ async def _send_single_item(
                 caption=caption,
                 parse_mode=parse_mode,
                 supports_streaming=True,
-                **_video_upload_kwargs(media_path),
+                **await asyncio.to_thread(_video_upload_kwargs, media_path),
             )
             return msg.video.file_id, msg.message_id
         if kind == "audio":
@@ -2641,7 +2671,7 @@ async def _send_media_group(
                         caption=_cap(i),
                         parse_mode=_pm(i),
                         supports_streaming=True,
-                        **_video_upload_kwargs(path),
+                        **await asyncio.to_thread(_video_upload_kwargs, path),
                     ))
 
             msgs = await patience.send(lambda: context.bot.send_media_group(chat_id=chat_id, media=media_group))
@@ -2777,8 +2807,13 @@ async def send_cache_entry(
                     msg = await context.bot.send_video(chat_id=chat_id, video=tg_file_id, **ak)
                 else:
                     with open(abs_path, "rb") as f:
-                        msg = await context.bot.send_video(chat_id=chat_id, video=f,
-                                                           supports_streaming=True, **ak)
+                        msg = await context.bot.send_video(
+                            chat_id=chat_id,
+                            video=f,
+                            supports_streaming=True,
+                            **await asyncio.to_thread(_video_upload_kwargs, Path(abs_path)),
+                            **ak,
+                        )
                 items[i]["tg_file_id"] = msg.video.file_id if msg.video else (
                     msg.document.file_id if msg.document else "")
                 first_caption_message_id = msg.message_id
@@ -4672,7 +4707,7 @@ async def _upload_inline_cache_item(
                 chat_id=chat_id,
                 video=f,
                 supports_streaming=True,
-                **_video_upload_kwargs(path),
+                **await asyncio.to_thread(_video_upload_kwargs, path),
             )
             return msg.video.file_id
         if kind == "audio":

@@ -367,6 +367,7 @@ find data/ig_user_cookies -type f -name 'user_*.txt' -printf '%p %s bytes\n'
 - Для inline media нужен заранее полученный Telegram `file_id`, поэтому рекомендуется `INLINE_CACHE_CHAT_ID`.
 - Instagram может требовать cookies даже для публичных Reels из-за rate limit, возраста, региона или авторизации.
 - Большие файлы могут не отправиться из-за лимитов Telegram и `MAX_SIZE_MB`.
+- В видео больше 10 МБ Telegram сам не заглядывает, поэтому размер кадра, длительность и превью ему сообщает бот.
 
 ## Безопасность
 
