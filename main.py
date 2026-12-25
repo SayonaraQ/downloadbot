@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack
+from html import unescape
 from itertools import batched
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable
@@ -2268,6 +2269,44 @@ def _add_tiktok_photos(ydl: YoutubeDL) -> None:
     ydl.add_info_extractor(TikTokPhotoIE())
 
 
+def _add_vk_posts(ydl: YoutubeDL) -> None:
+    """Teach ydl the posts of VK: it looks for their videos in markup that VK has dropped.
+
+    What is attached to a post is in the data of its page. A repost has two such blocks:
+    what was added to it and the original post.
+    """
+    try:
+        from yt_dlp.extractor import vk
+    except ImportError as e:
+        logger.warning("Посты VK недоступны с этой версией yt-dlp: %s", e)
+        return
+
+    class VKWallPostIE(vk.VKWallPostIE):  # takes the place of the original, as it has the same name
+        def _real_extract(self, url):
+            post_id = self._match_id(url)
+            page = self._download_payload("wkview", post_id, {"act": "show", "w": f"wall{post_id}"})[1]
+            title = f"Wall post {post_id}"
+            entries = []
+            for block in re.findall(r'data-exec="([^"]*PostContentContainer[^"]*)"', page):
+                post = json.loads(unescape(block))["PostContentContainer/init"]["item"]
+                for attachment in post.get("attachments") or []:
+                    kind = attachment["type"]
+                    if kind not in ("photo", "video", "clip"):
+                        continue
+                    media = attachment[kind]
+                    media_id = f"{media['owner_id']}_{media['id']}"
+                    if kind == "photo":
+                        largest = max(media["sizes"], key=lambda size: size["width"])
+                        entries.append({"id": media_id, "title": title, "formats": [_photo_format(largest["url"])]})
+                    else:
+                        # Some videos open only with the key from the post.
+                        key = f"?list={media['access_key']}" if media.get("access_key") else ""
+                        entries.append(self.url_result(f"https://vk.com/video{media_id}{key}", vk.VKIE))
+            return self.playlist_result(entries, post_id, title)
+
+    ydl.add_info_extractor(VKWallPostIE())
+
+
 def _check_duration_limit(info: Any) -> None:
     for entry in _iter_entries(info):
         _reject_live(entry)
@@ -2345,6 +2384,8 @@ def _download_media_with_cookie(
         else:
             if site == "tiktok":
                 _add_tiktok_photos(ydl)
+            elif site == "vk":
+                _add_vk_posts(ydl)
             info = ydl.extract_info(url, download=False)
 
         # If it's an Instagram story link with explicit id, try to download exactly that story

@@ -1,9 +1,9 @@
 """
-Offline checks for photo posts of Instagram and TikTok in main.py — no outside network.
+Offline checks for posts of Instagram, TikTok and VK in main.py — no outside network.
 
-A photo post and a carousel of photos and videos must come out whole, in the order of the post,
+A photo post and a post of photos and videos must come out whole, in the order of the post,
 photos in full size, and reach the chat as one album, or several if there are more than ten of them.
-Real yt-dlp with its real extractors and real python-telegram-bot: only the answers of Instagram, TikTok
+Real yt-dlp with its real extractors and real python-telegram-bot: only the answers of Instagram, TikTok, VK
 and Telegram are made up (same shape as the real ones), media are served by a local HTTP server.
 
 Exit code: 0 — all passed, 1 — at least one case failed (details in stdout).
@@ -11,6 +11,7 @@ Exit code: 0 — all passed, 1 — at least one case failed (details in stdout).
 from __future__ import annotations
 
 import asyncio
+import html
 import io
 import json
 import sys
@@ -21,12 +22,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 import yt_dlp
 from telegram import Bot, Chat, Message, Update
 from telegram.error import TelegramError
 from telegram.request import BaseRequest
-from yt_dlp.extractor import instagram, tiktok
+from yt_dlp.extractor import instagram, tiktok, vk
 from yt_dlp.networking import Response
 
 from main_parts import load
@@ -64,18 +66,32 @@ class InstagramIE(instagram.InstagramIE):
 
 class OfflineYDL(yt_dlp.YoutubeDL):
     tiktok_page = ""
+    vk_post = ""  # the page of the post -1_2, the only one there is
+    vk_videos: dict[str, tuple[str, str | None]] = {}  # id: address of the file, the key it opens with
 
     def __init__(self, params):
         super().__init__(params, auto_init=False)
-        for extractor in (InstagramIE, tiktok.TikTokIE, tiktok.TikTokVMIE):
+        for extractor in (InstagramIE, tiktok.TikTokIE, tiktok.TikTokVMIE, vk.VKIE, vk.VKWallPostIE):
             self.add_info_extractor(extractor())
 
     def to_stderr(self, *_, **__):
         pass  # the errors expected here are compared, not read
 
+    def _vk_answer(self, path: str, asked: dict[str, str]) -> list[Any]:
+        """VK's side: a refusal is an answer number 8."""
+        if path == "/wkview.php":
+            return ["0", [False, self.vk_post]] if asked["w"] == "wall-1_2" and self.vk_post else ["8", ['"Post not found"']]
+        address, key = self.vk_videos[asked["video"]]
+        if key != asked.get("list"):
+            return ["8", ['"Access restricted"']]
+        return ["0", ["", "", {"mvData": {"title": "Video", "duration": 5}, "player": {"params": [{"url720": address}]}}]]
+
     def urlopen(self, req):
         """TikTok's side: a short link leads to a photo post, any other one has the same page."""
         url = req if isinstance(req, str) else req.url
+        if "//vk.com/" in url:
+            answer = {"payload": self._vk_answer(urlsplit(url).path, dict(parse_qsl(req.data.decode())))}
+            return Response(io.BytesIO(json.dumps(answer).encode()), url, {"Content-Type": "application/json"})
         if "tiktok.com/" not in url:
             return super().urlopen(req)
         final = "https://www.tiktok.com/@someone/photo/1?_r=1" if "//vt." in url else url
@@ -163,6 +179,32 @@ def main() -> int:
         OfflineYDL.tiktok_page = f'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{page}</script>'
         return fetch(link, "tiktok")
 
+    def vk_photo(name: str) -> dict[str, Any]:
+        """The sizes are not in order, and some copies are cropped."""
+        sizes = {"s": (75, 56), "x": (604, 453), "w": (2560, 1920), "r": (510, 340), "y": (807, 605)}
+        return {"type": "photo", "photo": {"owner_id": -1, "id": 9, "access_key": "9f", "sizes": [
+            {"type": size, "width": width, "height": height, "url": f"{base}/9/{name}-{size}"}
+            for size, (width, height) in sizes.items()
+        ]}}
+
+    def vk_video(number: int, key: str | None = None, kind: str = "video") -> dict[str, Any]:
+        OfflineYDL.vk_videos[f"-1_{number}"] = f"{base}/9/video{number}", key
+        return {"type": kind, kind: {"owner_id": -1, "id": number, "duration": 5} | ({"access_key": key} if key else {})}
+
+    def vk_post(*blocks: list[dict[str, Any]], link: str = "wall-1_2") -> Any:
+        """The same for a VK post. Every block is what is attached; a repost has two: its own and of the original post."""
+        body = "".join(
+            '<div class="PostContentContainer" data-exec="%s"></div>'
+            % html.escape(json.dumps({"PostContentContainer/init": {"item": {"attachments": block}}}).replace("/", r"\/"))
+            for block in blocks
+        )
+        comment = '<a href="/video-7_7" data-video="-7_7" data-exec="{&quot;Reply&quot;:1}">a video in a comment</a>'
+        OfflineYDL.vk_post = body and f'<div id="wl_post"><div id="wl_post_body">{body}</div>{comment}</div>'
+        return fetch(f"https://vk.com/{link}", "vk")
+
+    vk_music = {"type": "audio", "audio": {"owner_id": -1, "id": 8, "title": "Song", "url": ""}}
+    vk_link = {"type": "link", "link": {"url": "https://example.com", "photo": vk_photo("preview")["photo"]}}
+
     def fetch(url: str, site: str, **settings: Any) -> Any:
         run = load(
             "_download_media_with_cookie", YoutubeDL=OfflineYDL, MAX_SIZE_MB=1, MAX_DOWNLOAD_SEC=60,
@@ -175,7 +217,7 @@ def main() -> int:
             try:
                 files = run(url, Path(tmp), cookiefile=None, site=site)["files"]
                 return [Path(file).read_bytes().rstrip(b"\0").decode() for file in files]
-            except yt_dlp.utils.YoutubeDLError as exc:
+            except (yt_dlp.utils.YoutubeDLError, OSError) as exc:
                 return f"{type(exc).__name__}: {exc}"
 
     def keep(url: str, count: int) -> list[str]:
@@ -269,6 +311,17 @@ def main() -> int:
             tiktok_post("https://www.tiktok.com/@someone/photo/1", video={"playAddr": f"{base}/9/video", "duration": 5}), ["video"]),
         "a photo post for friends only: an error that tells why": (
             "do not have permission" in str(tiktok_post("https://www.tiktok.com/@someone/photo/1", "A", status=10222)), True),
+        "a VK post with photos and videos: everything, in the order of the post, photos in full size": (
+            vk_post([vk_photo("C"), vk_video(5), vk_photo("A"), vk_photo("B")]), ["C-w", "video5", "A-w", "B-w"]),
+        "a video of a VK post that opens only with the key from it": (vk_post([vk_video(5, key="5f")]), ["video5"]),
+        "a clip in a VK post": (vk_post([vk_video(6, kind="clip")]), ["video6"]),
+        "a VK repost: what was added to it, then the original post": (
+            vk_post([vk_photo("A")], [vk_video(5), vk_photo("B")]), ["A-w", "video5", "B-w"]),
+        "a VK repost without a word: the original post": (vk_post(None, [vk_video(5)]), ["video5"]),
+        "music and links of a VK post do not get in the way": (vk_post([vk_music, vk_link, vk_photo("A")]), ["A-w"]),
+        "a VK post opened over the page of a community": (vk_post([vk_video(5)], link="club1?w=wall-1_2%2Fall"), ["video5"]),
+        "a VK post that is gone: an error that tells why": ("Post not found" in str(vk_post()), True),
+        "a VK video is still a video": (fetch("https://vk.com/video-1_5", "vk"), ["video5"]),
         "a photo with an ad is sent as a photo": (send(".jpg"), ([(["photo"], "ad")], 100, ["id0"], [])),
         "the same photo sent again by its id": (send(".jpg", by_id=True), ([(["photo"], "ad")], 100, ["id0"], [])),
         "a video with an ad is still sent as a video": (send(".mp4"), ([(["video"], "ad")], 100, ["id0"], [])),
